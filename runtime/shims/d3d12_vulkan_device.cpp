@@ -1177,8 +1177,9 @@ struct DeviceState {
         }
         auto* mapped = arena.mapped + offset;
         const auto* pages = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(start));
-        copy_title_pages(mapped, pages, std::size_t(size));
-        add_shadow({pages, mapped, std::size_t(size)});
+        ShadowPagesPtr tracker = make_shadow_pages(pages, mapped, std::size_t(size));
+        tracker->refresh();
+        add_shadow(std::move(tracker));
         aliases.add(start, size, offset);
         title_windows.push_back({start, offset});
         title_window_bytes += size;
@@ -2617,6 +2618,18 @@ public:
             bda.buffer = buffer_;
             buffer_va_ = vk.vkGetBufferDeviceAddress(device_.info.device, &bda);
             gpu_va_ = buffer_va_;
+            if (device_.arena.address &&
+                (buffer_va_ < device_.arena.address || ((buffer_va_ - device_.arena.address) >> 48) != 0)) {
+                vk.vkDestroyBuffer(device_.info.device, buffer_, nullptr);
+                buffer_ = VK_NULL_HANDLE;
+                vk.vkFreeMemory(device_.info.device, memory_, nullptr);
+                memory_ = VK_NULL_HANDLE;
+                mapped_ = nullptr;
+                host_import_ = false;
+                va_ = 0;
+                buffer_va_ = gpu_va_ = 0;
+                return E_OUTOFMEMORY;
+            }
         }
         device_.log_va("title-placed buffer", va_, desc_.Width);
         leonida::ResourceBinding binding{};
@@ -2663,7 +2676,8 @@ public:
                                                            arena_offset_, DeviceState::arena_buffer)) {
             in_arena_ = true;
             shadow_ = device_.arena.mapped + arena_offset_;
-            copy_title_pages(shadow_, pages, std::size_t(desc_.Width));
+            ShadowPagesPtr tracker = make_shadow_pages(pages, shadow_, std::size_t(desc_.Width));
+            tracker->refresh();
             mapped_ = address;
             va_ = reinterpret_cast<std::uintptr_t>(address);
             buffer_va_ = gpu_va_ = device_.arena.address + arena_offset_;
@@ -2675,7 +2689,7 @@ public:
             binding.host = shadow_;
             binding.va = va_;
             device_.context->add_resource(id(), binding);
-            device_.add_shadow({pages, shadow_, std::size_t(desc_.Width)});
+            device_.add_shadow(std::move(tracker));
             alias_title_va(arena_offset_);
             return S_OK;
         }
