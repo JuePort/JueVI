@@ -4651,8 +4651,15 @@ public:
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
         recipe_.blend = blend;
-        graphics_.pipeline = build(0);
-        if (!graphics_.pipeline) return E_FAIL;
+        static const bool lazy_pso = [] {
+            char buf[8] = {};
+            size_t len = 0;
+            return getenv_s(&len, buf, "LEONIDA_LAZY_PSO") == 0 && len > 1 && buf[0] != '0';
+        }();
+        if (!lazy_pso) {
+            graphics_.pipeline = build(0);
+            if (!graphics_.pipeline) return E_FAIL;
+        }
         graphics_.variant = [this](std::uint32_t unbound) { return variant(unbound); };
 
         if (code_stage) {

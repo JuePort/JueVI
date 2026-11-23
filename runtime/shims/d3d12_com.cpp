@@ -469,9 +469,9 @@ public:
 
     void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::DrawInstanced");
-        static std::atomic<std::uint64_t> draw_n{0};
+        static std::atomic<std::uint64_t> draw_n{0}, big_n{0};
         const std::uint64_t n = draw_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 5 || (n % 300) == 0) {
+        if (n <= 5 || (n % 300) == 0 || (vertices > 3 && big_n.fetch_add(1, std::memory_order_relaxed) < 10)) {
             std::fprintf(stderr, "[rt] diag: DrawInstanced #%llu v=%u inst=%u fv=%u fi=%u\n",
                          static_cast<unsigned long long>(n), vertices, instances, first_vertex, first_instance);
         }
@@ -484,6 +484,12 @@ public:
     void STDMETHODCALLTYPE DrawIndexedInstanced(UINT indices, UINT instances, UINT first_index, INT base_vertex,
                                                 UINT first_instance) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::DrawIndexedInstanced");
+        static std::atomic<std::uint64_t> di_n{0};
+        const std::uint64_t n = di_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 10 || (n % 500) == 0) {
+            std::fprintf(stderr, "[rt] diag: DrawIndexedInstanced #%llu idx=%u inst=%u fi=%u bv=%d\n",
+                         static_cast<unsigned long long>(n), indices, instances, first_index, base_vertex);
+        }
         if (defer([=](GraphicsCommandList& l) {
                 l.record_draw(true, indices, instances, first_index, base_vertex, first_instance);
             }, true))

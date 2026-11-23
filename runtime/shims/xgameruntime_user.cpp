@@ -199,6 +199,7 @@ HRESULT STDMETHODCALLTYPE user_add_async(void*, XUserAddOptions options, XAsyncB
     if ((bits & static_cast<uint32_t>(XUserAddOptions::AddDefaultUserSilently)) &&
         (bits & static_cast<uint32_t>(XUserAddOptions::AllowGuests)))
         return E_INVALIDARG;
+    std::fprintf(stderr, "[rt] diag: XUserAddAsync called (options=0x%x)\n", static_cast<unsigned>(options));
     return XAsyncBegin(async, nullptr, &kAddIdentity, "XUserAddAsync", add_provider);
 }
 
@@ -206,7 +207,10 @@ HRESULT STDMETHODCALLTYPE user_add_async(void*, XUserAddOptions options, XAsyncB
 HRESULT STDMETHODCALLTYPE user_add_result(void*, XAsyncBlock* async, XUserHandle* user) {
     if (!user) return E_POINTER;
     *user = nullptr;
-    return XAsyncGetResult(async, &kAddIdentity, sizeof(*user), user, nullptr);
+    const HRESULT hr = XAsyncGetResult(async, &kAddIdentity, sizeof(*user), user, nullptr);
+    std::fprintf(stderr, "[rt] diag: XUserAddResult hr=0x%08lx handle=%p\n",
+                 static_cast<unsigned long>(hr), static_cast<void*>(*user));
+    return hr;
 }
 
 // 9: HRESULT XUserGetLocalId(XUserHandle user, XUserLocalId* userLocalId)

@@ -1414,6 +1414,7 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
                      static_cast<unsigned long>(hr));
     }
+    Sleep(16);  // cap unpaced PresentX loop (~60 fps) so background shader/asset loader threads keep full CPU
     return hr_to_u64(hr);
 }
 
@@ -2903,6 +2904,11 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
     *out = nullptr;
     if (!desc) return E_INVALIDARG;
     if (!riid) return E_POINTER;
+    static const bool skip_67 = [] {
+        char buf[8] = {};
+        return GetEnvironmentVariableA("LEONIDA_SKIP_COMPUTE_67", buf, sizeof(buf)) > 0 && buf[0] != '0';
+    }();
+    if (skip_67) return E_INVALIDARG;
 
     // FSPX description layout (docs/fspx.md §How the DLL reads it):
     struct XboxNativeComputePipelineStateDesc {

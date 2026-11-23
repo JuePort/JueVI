@@ -575,6 +575,12 @@ public:
     }
 
     void STDMETHODCALLTYPE Submit() override {
+        static std::atomic<uint64_t> sub_n{0};
+        const uint64_t n = sub_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 250) == 0) {
+            std::fprintf(stderr, "[rt] diag: dstorage Submit #%llu errors=%u\n",
+                         static_cast<unsigned long long>(n), stats().s.ErrorCount);
+        }
         std::lock_guard lock(mutex_);
         submit_locked();
     }
