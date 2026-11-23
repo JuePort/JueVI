@@ -6435,17 +6435,6 @@ public:
             layout.compute_resource_heap_sgpr = compute.resource_heap_sgpr;
             layout.compute_sampler_heap_sgpr = compute.sampler_heap_sgpr;
         }
-        for (std::size_t i = 0; i < parsed.sig.params.size(); ++i) {
-            std::uint32_t first = UINT32_MAX;
-            for (std::uint32_t d = 0; packed.ok && d < packed.dword_count; ++d)
-                if (packed.provenance[d].param_index == i) {
-                    first = d;
-                    break;
-                }
-            layout.parameters.push_back({parsed.sig.params[i].type, first, parsed.sig.params[i].num_values,
-                                         compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr,
-                                         table_view_descriptors(parsed.sig.params[i])});
-        }
         if (packed.ok) {
             layout.graphics_resource_heap_sgpr = packed.resource_heap_sgpr;
             layout.graphics_sampler_heap_sgpr = packed.sampler_heap_sgpr;
@@ -6455,7 +6444,8 @@ public:
             layout.parameters.push_back({parsed.sig.params[i].type,
                                          packed.ok ? packed.first_sgpr[i] : rt::rootsig::kNoSgpr,
                                          parsed.sig.params[i].num_values,
-                                         compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr});
+                                         compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr,
+                                         table_view_descriptors(parsed.sig.params[i])});
         register_static_samplers(parsed.sig);
         auto* signature = new RootSignature(
             std::move(layout), leonida::sha256_hex({static_cast<const std::uint8_t*>(blob), size}));
