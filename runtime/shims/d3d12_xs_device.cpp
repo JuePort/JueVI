@@ -1414,7 +1414,7 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
                      static_cast<unsigned long>(hr));
     }
-    Sleep(16);  // cap unpaced PresentX loop (~60 fps) so background shader/asset loader threads keep full CPU
+    Sleep(4);  // cap unpaced PresentX loop (~200 fps) so background shader/asset loader threads keep CPU
     return hr_to_u64(hr);
 }
 

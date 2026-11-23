@@ -577,9 +577,9 @@ public:
     void STDMETHODCALLTYPE Submit() override {
         static std::atomic<uint64_t> sub_n{0};
         const uint64_t n = sub_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 5 || (n % 250) == 0) {
-            std::fprintf(stderr, "[rt] diag: dstorage Submit #%llu errors=%u\n",
-                         static_cast<unsigned long long>(n), stats().s.ErrorCount);
+        if (n <= 5 || (n >= 270 && n <= 320) || (n % 250) == 0) {
+            std::fprintf(stderr, "[rt] diag: dstorage Submit #%llu errors=%u pending=%zu\n",
+                         static_cast<unsigned long long>(n), stats().s.ErrorCount, entries_.size());
         }
         std::lock_guard lock(mutex_);
         submit_locked();
@@ -728,7 +728,15 @@ private:
                 std::lock_guard lock(mutex_);
                 in_flight_ = false;
                 space_.notify_all();
-                if (entries_.empty()) idle_.notify_all();
+                if (entries_.empty()) {
+                    idle_.notify_all();
+                    static std::atomic<uint64_t> last_idle_logged{0};
+                    const uint64_t done = diag_done_count_.load(std::memory_order_relaxed);
+                    if (done >= 8700 && done != last_idle_logged.exchange(done, std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "[rt] diag: dstorage worker drained idle done=%llu errors=%u\n",
+                                     static_cast<unsigned long long>(done), stats().s.ErrorCount);
+                    }
+                }
             }
         }
     }
@@ -766,10 +774,24 @@ private:
                 break;
         }
         if (FAILED(hr)) {
+            static std::atomic<uint64_t> fail_n{0};
+            const uint64_t fn = fail_n.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (fn <= 10) {
+                std::fprintf(stderr,
+                             "[rt] diag: dstorage FAILED #%llu hr=0x%08lx type=%d opts=0x%llx src=%u dst=%u inter=%u\n",
+                             static_cast<unsigned long long>(fn), static_cast<unsigned long>(hr), int(e.type),
+                             static_cast<unsigned long long>(e.request.Options.AsUINT64),
+                             e.request.SourceSize, e.request.DestinationSize, e.request.IntermediateSize);
+            }
             DSTORAGE_ERROR_FIRST_FAILURE f{};
             f.HResult = hr;
             describe(e, f);
             record_failure(f);
+        }
+        const uint64_t dn = diag_done_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((dn % 200) == 0) {
+            std::fprintf(stderr, "[rt] diag: dstorage completed #%llu errors=%u\n",
+                         static_cast<unsigned long long>(dn), stats().s.ErrorCount);
         }
     }
 
@@ -963,6 +985,7 @@ private:
     std::mutex error_mutex_;
     DSTORAGE_ERROR_RECORD record_{};
     HANDLE error_event_ = nullptr;
+    static inline std::atomic<uint64_t> diag_done_count_{0};
 };
 
 // ---- The factory ----------------------------------------------------------------------------------------------------

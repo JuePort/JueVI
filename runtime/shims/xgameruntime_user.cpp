@@ -215,6 +215,9 @@ HRESULT STDMETHODCALLTYPE user_add_result(void*, XAsyncBlock* async, XUserHandle
 
 // 9: HRESULT XUserGetLocalId(XUserHandle user, XUserLocalId* userLocalId)
 HRESULT STDMETHODCALLTYPE user_get_local_id(void*, XUserHandle user, XUserLocalId* id) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserGetLocalId called\n");
     if (!id) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     id->value = kOfflineLocalId;
@@ -232,6 +235,9 @@ HRESULT STDMETHODCALLTYPE user_find_by_local_id(void*, XUserLocalId id, XUserHan
 
 // 11: HRESULT XUserGetId(XUserHandle user, uint64_t* userId)
 HRESULT STDMETHODCALLTYPE user_get_id(void*, XUserHandle user, uint64_t* id) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserGetId called\n");
     if (!id) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     *id = kOfflineXuid;
@@ -249,6 +255,9 @@ HRESULT STDMETHODCALLTYPE user_find_by_id(void*, uint64_t id, XUserHandle* handl
 
 // 13: HRESULT XUserGetIsGuest(XUserHandle user, bool* isGuest)
 HRESULT STDMETHODCALLTYPE user_get_is_guest(void*, XUserHandle user, bool* guest) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserGetIsGuest called\n");
     if (!guest) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     *guest = false;
@@ -257,6 +266,9 @@ HRESULT STDMETHODCALLTYPE user_get_is_guest(void*, XUserHandle user, bool* guest
 
 // 14: HRESULT XUserGetState(XUserHandle user, XUserState* state)
 HRESULT STDMETHODCALLTYPE user_get_state(void*, XUserHandle user, XUserState* state) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserGetState called\n");
     if (!state) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     *state = XUserState::SignedIn;
@@ -292,6 +304,9 @@ template <int Slot, HRESULT Error> HRESULT STDMETHODCALLTYPE offline_failure(voi
 
 // 19: HRESULT XUserGetAgeGroup(XUserHandle user, XUserAgeGroup* ageGroup)
 HRESULT STDMETHODCALLTYPE user_get_age_group(void*, XUserHandle user, XUserAgeGroup* group) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserGetAgeGroup called\n");
     if (!group) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     *group = XUserAgeGroup::Adult;
@@ -303,6 +318,9 @@ HRESULT STDMETHODCALLTYPE user_get_age_group(void*, XUserHandle user, XUserAgeGr
 // (multiplayer and the like then fail at the network, as on a console without one).
 HRESULT STDMETHODCALLTYPE user_check_privilege(void*, XUserHandle user, uint32_t, uint32_t, bool* has,
                                                XUserPrivilegeDenyReason* reason) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserCheckPrivilege called\n");
     if (!has) return E_POINTER;
     if (!valid(user)) return E_INVALIDARG;
     *has = true;
@@ -333,6 +351,9 @@ uint64_t g_next_token = 1;
 
 HRESULT STDMETHODCALLTYPE user_register_change(void*, XTaskQueueHandle, void*, XUserChangeEventCallback callback,
                                                XTaskQueueRegistrationToken* token) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] diag: XUserRegisterForChangeEvent called\n");
     if (!callback || !token) return E_POINTER;
     std::lock_guard<std::mutex> lock(g_tokens_mutex);
     token->token = g_next_token++;
@@ -389,6 +410,10 @@ bool STDMETHODCALLTYPE user_is_store_user(void*, XUserHandle) { return true; }
 // terminator.
 HRESULT STDMETHODCALLTYPE user_get_gamertag(void*, XUserHandle user, XUserGamertagComponent component, size_t size,
                                             char* out, size_t* used) {
+    static std::atomic<bool> gt_logged{false};
+    if (!gt_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[rt] diag: XUserGetGamertag called (component=%u)\n", static_cast<unsigned>(component));
+    }
     if (used) *used = 0;
     if (!valid(user)) return E_INVALIDARG;
     const char* text = nullptr;

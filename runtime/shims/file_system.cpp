@@ -668,6 +668,12 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
         return INVALID_HANDLE_VALUE;
     }
     const HANDLE h = ::CreateFileW(t.path.c_str(), access, share, attributes, disposition, flags, template_file);
+    static std::atomic<uint64_t> cf_n{0};
+    const uint64_t n = cf_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 80 && n <= 160) {
+        std::fprintf(stderr, "[rt] diag: CreateFileW #%llu ok=%d path=%ls\n",
+                     static_cast<unsigned long long>(n), h != INVALID_HANDLE_VALUE ? 1 : 0, name);
+    }
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         note_open_failure("CreateFileW", name, error, _ReturnAddress());

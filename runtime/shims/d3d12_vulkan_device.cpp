@@ -4763,17 +4763,20 @@ public:
             pipeline_.bindless_set = device_.bindless->set();
         }
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
-        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        pipeline_info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        pipeline_info.stage.module = module_;
-        pipeline_info.stage.pName = "main";
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
-        subgroup_size_for(*entry, required_size, pipeline_info.stage);
-        pipeline_info.layout = pipeline_.layout;
-        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
-            VK_SUCCESS)
-            return E_FAIL;
+        compute_stage_ = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        compute_stage_.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        compute_stage_.module = module_;
+        compute_stage_.pName = "main";
+        subgroup_size_for(*entry, compute_required_size_, compute_stage_);
+
+        static const bool lazy_pso = []() {
+            const char* v = std::getenv("LEONIDA_LAZY_PSO");
+            return v && v[0] && v[0] != '0';
+        }();
+        if (!lazy_pso) {
+            if (!build_compute()) return E_FAIL;
+        }
+        pipeline_.build = [this]() { return build_compute(); };
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
@@ -4907,8 +4910,28 @@ private:
         return pipeline;
     }
 
+    VkPipeline build_compute() {
+        std::lock_guard lock(variants_mutex_);
+        if (pipeline_.pipeline) return pipeline_.pipeline;
+        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline_info.stage = compute_stage_;
+        if (compute_stage_.pNext) pipeline_info.stage.pNext = &compute_required_size_;
+        pipeline_info.layout = pipeline_.layout;
+        if (device_.context->vk.vkCreateComputePipelines(device_.info.device, device_.pipeline_cache(), 1,
+                                                         &pipeline_info, nullptr, &pipeline_.pipeline) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        static std::atomic<std::uint64_t> lazy_cs_count{0};
+        const std::uint64_t n = lazy_cs_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 10 || (n % 50) == 0) {
+            std::fprintf(stderr, "[rt] diag: lazy compute PSO compiled #%llu\n", static_cast<unsigned long long>(n));
+        }
+        return pipeline_.pipeline;
+    }
+
     DeviceState& device_;
     leonida::ComputePipeline pipeline_;
+    VkPipelineShaderStageCreateInfo compute_stage_{};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required_size_{};
     leonida::GraphicsPipeline graphics_;
     Recipe recipe_;
     std::mutex variants_mutex_;

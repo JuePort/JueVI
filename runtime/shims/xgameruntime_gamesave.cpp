@@ -592,11 +592,13 @@ HRESULT begin(XAsyncBlock* async, Job* job, const char* name) {
 // 3: HRESULT XGameSaveInitializeProvider(XUserHandle requestingUser, const char* configurationId, bool syncOnDemand,
 //                                         XGameSaveProviderHandle* provider)
 HRESULT STDMETHODCALLTYPE save_init(void*, XUserHandle user, const char* config_id, bool, XGameSaveProviderHandle* out) {
+    std::fprintf(stderr, "[rt] diag: XGameSaveInitializeProvider called (config=%s)\n", config_id ? config_id : "<null>");
     return open_provider(user, config_id, out);
 }
 
 // 4: HRESULT XGameSaveInitializeProviderAsync(XUserHandle, const char* configurationId, bool syncOnDemand, XAsyncBlock*)
 HRESULT STDMETHODCALLTYPE save_init_async(void*, XUserHandle user, const char* config_id, bool, XAsyncBlock* async) {
+    std::fprintf(stderr, "[rt] diag: XGameSaveInitializeProviderAsync called (config=%s)\n", config_id ? config_id : "<null>");
     if (!user || !config_id) return E_INVALIDARG;
     auto* job = new Job{&kInitIdentity};
     job->user = user;
