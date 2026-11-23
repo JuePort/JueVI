@@ -411,7 +411,7 @@ private:
     // for the next origin or an open latency slot.
     std::int32_t current_token_locked(std::uint64_t* token) {
         if (shutdown_ || suspended_) return pacer_hr::invalid_state;
-        *token = ++issued_;
+        *token = tokens_->issue();
         if (!interval_set_ || !armed_) return pacer_hr::ok;
         const std::uint64_t now = clock_.now_us();
         retire_locked(now);
