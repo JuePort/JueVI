@@ -37,6 +37,7 @@
 #include "shims.h"
 #include "startup_trace.h"
 #include "../src/title_va_alias.h"
+#include "../src/title_page_watch.h"
 
 namespace {
 
