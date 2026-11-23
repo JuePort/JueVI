@@ -1354,10 +1354,18 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    return hr_to_u64(state->xbox->PresentX(
+    const HRESULT hr = state->xbox->PresentX(
         static_cast<UINT>(plane_count),
         reinterpret_cast<const rt::d3d12::XboxPresentPlaneParameters*>(planes),
-        reinterpret_cast<const rt::d3d12::XboxPresentParameters*>(params)));
+        reinterpret_cast<const rt::d3d12::XboxPresentParameters*>(params));
+    static std::atomic<std::uint64_t> present_count{0};
+    const std::uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 5 || (n % 60) == 0 || FAILED(hr)) {
+        std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
+                     static_cast<unsigned long>(hr));
+    }
+    return hr_to_u64(hr);
 }
 
 #else  // !LEONIDA_VULKAN_DEVICE: this translation unit stands alone (mock and COM tests)
@@ -1483,6 +1491,24 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 return hr_to_u64(S_OK);
             }
             if (Slot == (newer ? 32u : 30u)) return queue_present_x(self, a1, a2, a3);  // PresentX
+            if (Slot == 35u) {
+                // Console ExecuteCommandListsX(count, lists) at queue slot 35 (#7286): unwrap list proxies and
+                // forward to PC slot 10 (ExecuteCommandLists).
+                const std::uint64_t count = static_cast<UINT>(a1);
+                UnwrappedArray unwrapped;
+                if (!unwrapped.fill(a2, count)) return hr_to_u64(E_OUTOFMEMORY);
+                const std::uint64_t lists = unwrapped.data() ? unwrapped.data() : a2;
+                d3d12_trace::record("XboxID3D12CommandQueue::ExecuteCommandListsX");
+                static std::atomic<std::uint64_t> exec_count{0};
+                const std::uint64_t n = exec_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 5 || (n % 500) == 0) {
+                    std::fprintf(stderr, "[rt] d3d12_xs: ExecuteCommandListsX #%llu count=%llu\n",
+                                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(count));
+                }
+                using ExecFn = void(WINAPI*)(void*, UINT, std::uint64_t);
+                reinterpret_cast<ExecFn>(self->real_vtable[10])(self->real, static_cast<UINT>(count), lists);
+                return 0;
+            }
             if (Slot >= self->slot_count || (newer && (Slot == 14 || Slot == 15))) {
                 d3d12_trace::record(child_trace_name<K>(Slot), "console-only");
                 return hr_to_u64(S_OK);  // unmodelled console queue methods: frame pacing flows through them
@@ -3248,7 +3274,19 @@ HRESULT proxy_create_pipeline_state(DeviceProxy* self, const D3D12_PIPELINE_STAT
     if (self->slot_count <= 47) return refuse_beyond_device(86, self->slot_count);  // predates ID3D12Device2
     if (!riid) return E_POINTER;
     using Fn = HRESULT(WINAPI*)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*, const IID*, void**);
-    return reinterpret_cast<Fn>(self->real_vtable[47])(self->real, desc, riid, out);
+    const HRESULT hr = reinterpret_cast<Fn>(self->real_vtable[47])(self->real, desc, riid, out);
+    static std::atomic<std::uint64_t> pso_total{0}, pso_ok{0}, pso_fail{0};
+    const std::uint64_t n = pso_total.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (SUCCEEDED(hr)) pso_ok.fetch_add(1, std::memory_order_relaxed);
+    else pso_fail.fetch_add(1, std::memory_order_relaxed);
+    if (n <= 3 || (n % 2000) == 0) {
+        std::fprintf(stderr, "[rt] d3d12_xs: CreatePipelineState(86) #%llu ok=%llu fail=%llu last_hr=0x%08lx\n",
+                     static_cast<unsigned long long>(n),
+                     static_cast<unsigned long long>(pso_ok.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(pso_fail.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long>(hr));
+    }
+    return hr;
 }
 
 // Xbox slot 101: CreateStateObject(desc, riid, out), forwarded to PC ID3D12Device5::CreateStateObject (PC slot 62,
