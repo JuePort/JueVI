@@ -130,6 +130,15 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
 
     // All planes carry the token of one frame.
     const std::uint64_t token = planes[0].Token;
+    if (presents_ < 5 || (presents_ % 300) == 0) {
+        ID3D12Resource* r0 = (planes[0].ResourceCount > 0 && planes[0].ppResources) ? planes[0].ppResources[0] : nullptr;
+        D3D12_RESOURCE_DESC rd{};
+        if (r0) rd = r0->GetDesc();
+        std::fprintf(stderr, "[rt] diag: PresentX_in #%llu res=%p (%llux%u fmt=%u) cs=%u compose=%d\n",
+                     static_cast<unsigned long long>(presents_ + 1), static_cast<void*>(r0),
+                     static_cast<unsigned long long>(rd.Width), rd.Height, static_cast<unsigned>(rd.Format),
+                     static_cast<unsigned>(planes[0].ColorSpace), int(plane_count));
+    }
     for (UINT i = 0; i < plane_count; ++i) {
         const XboxPresentPlaneParameters& plane = planes[i];
         if (plane.Token != token || plane.ResourceCount == 0 || !plane.ppResources || !plane.ppResources[0])

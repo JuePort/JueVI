@@ -469,6 +469,12 @@ public:
 
     void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::DrawInstanced");
+        static std::atomic<std::uint64_t> draw_n{0};
+        const std::uint64_t n = draw_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 300) == 0) {
+            std::fprintf(stderr, "[rt] diag: DrawInstanced #%llu v=%u inst=%u fv=%u fi=%u\n",
+                         static_cast<unsigned long long>(n), vertices, instances, first_vertex, first_instance);
+        }
         if (defer([=](GraphicsCommandList& l) { l.record_draw(false, vertices, instances, first_vertex, 0, first_instance); },
                   true))
             return;
@@ -708,8 +714,15 @@ public:
         d3d12_trace::record("ID3D12GraphicsCommandList::ClearRenderTargetView");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
         if (!view.ptr || !color) return check(false);
-        check(list_.clear_render_target(*reinterpret_cast<const leonida::TargetView*>(view.ptr),
-                                        {color[0], color[1], color[2], color[3]}, to_rects(count, rects)));
+        const auto& tv = *reinterpret_cast<const leonida::TargetView*>(view.ptr);
+        static std::atomic<std::uint64_t> clear_n{0};
+        const std::uint64_t n = clear_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 300) == 0) {
+            std::fprintf(stderr, "[rt] diag: ClearRTV #%llu res=%llu rgba=(%.3f,%.3f,%.3f,%.3f) rects=%u\n",
+                         static_cast<unsigned long long>(n), static_cast<unsigned long long>(tv.resource),
+                         color[0], color[1], color[2], color[3], count);
+        }
+        check(list_.clear_render_target(tv, {color[0], color[1], color[2], color[3]}, to_rects(count, rects)));
     }
 
     void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE view, D3D12_CLEAR_FLAGS flags,
@@ -1471,6 +1484,19 @@ private:
 
     // A draw needs a graphics pipeline, a graphics root signature and a topology.
     void record_draw(bool indexed, UINT count, UINT instances, UINT first, INT base_vertex, UINT first_instance) {
+        static std::atomic<std::uint64_t> rd_n{0};
+        const std::uint64_t n = rd_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 300) == 0) {
+            std::fprintf(stderr,
+                         "[rt] diag: record_draw #%llu pso=0x%llx layout=%p topo=%u vp=(%.0fx%.0f) "
+                         "sc=(%d,%d,%d,%d) dv=%p v=%u\n",
+                         static_cast<unsigned long long>(n),
+                         static_cast<unsigned long long>(graphics_pipeline_),
+                         static_cast<const void*>(graphics_.layout), static_cast<unsigned>(topology_),
+                         viewport_.width, viewport_.height,
+                         scissor_.left, scissor_.top, scissor_.right, scissor_.bottom,
+                         static_cast<const void*>(draw_views().get()), count);
+        }
         if (!graphics_pipeline_ || !graphics_.layout || !topology_) return check(false);
         note_direct_heap_indexing(graphics_.layout);
         // No viewport (never set, or unbound with RSSetViewports(0)) or an empty one: D3D12 rasterizes nothing,
