@@ -36,19 +36,45 @@ inline std::uint32_t without_depth_stencil_uav(D3D12_RESOURCE_DIMENSION dimensio
     return flags;
 }
 
+inline bool texture_format_allows_uav(DXGI_FORMAT format) {
+    const auto f = static_cast<std::uint32_t>(format);
+    return (f >= 1 && f <= 4) || (f >= 9 && f <= 18) || (f >= 23 && f <= 28) || (f >= 30 && f <= 39) ||
+           (f >= 41 && f <= 43) || (f >= 48 && f <= 54) || (f >= 56 && f <= 64) || f == 87 || f == 90;
+}
+
 // The PC flags of a console description: the PC bits only, without unordered access on a depth-stencil texture.
 inline std::uint32_t pc_resource_flags(D3D12_RESOURCE_DIMENSION dimension, std::uint32_t xbox_flags) {
     return without_depth_stencil_uav(dimension, xbox_flags & kPcResourceFlagsMask);
 }
 
-// Strip Xbox-only flags and translate the Xbox tiled layout. Preserve all other layouts so the host can validate them.
+// Strip Xbox-only flags, map console-only texture formats, and translate Xbox tiled layouts (>= 0x100).
 inline D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& xbox) {
     D3D12_RESOURCE_DESC pc = xbox;
-    if (pc.Layout == kXboxTiledResourceLayout) {
+    const auto raw_layout = static_cast<std::uint32_t>(pc.Layout);
+    if (pc.Layout == kXboxTiledResourceLayout || raw_layout >= 0x100u) {
         pc.Layout = pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                                                                    : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     }
-    pc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(pc_resource_flags(xbox.Dimension, static_cast<std::uint32_t>(xbox.Flags)));
+    std::uint32_t flags = pc_resource_flags(xbox.Dimension, static_cast<std::uint32_t>(xbox.Flags));
+    const auto f = static_cast<std::uint32_t>(pc.Format);
+    constexpr std::uint32_t kRtv = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    constexpr std::uint32_t kUav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (f >= 118 && f <= 120) {
+        pc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    } else if (f == 116 || f == 117) {
+        pc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    } else if (((f == 86 || f == 115) && (flags & (kRtv | kUav))) || (f == 85 && (flags & kUav))) {
+        pc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (f == 88 && (flags & kUav)) {
+        pc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    } else if (f == 67 && (flags & (kRtv | kUav))) {
+        pc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    }
+    if (pc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (flags & kUav) &&
+        (pc.SampleDesc.Count > 1 || !texture_format_allows_uav(pc.Format))) {
+        flags &= ~kUav;
+    }
+    pc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(flags);
     return pc;
 }
 

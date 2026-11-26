@@ -145,6 +145,10 @@ SIZE_T __stdcall XMemVirtualQuery(HANDLE process, const void* address, void* out
     if (!written) return 0;
 
     std::memcpy(out, &info, written < kVirtualQueryOutSize ? written : kVirtualQueryOutSize);
+    if (info.State == MEM_COMMIT) {
+        const uint64_t xmem_flags = 3;  // bits 0-1: CPU/GPU readable (required by XboxBvhBuilder.dll)
+        std::memcpy(static_cast<uint8_t*>(out) + 0x30, &xmem_flags, sizeof(xmem_flags));
+    }
     return written;
 }
 
@@ -370,6 +374,10 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
 
     const DWORD unsupported = allocation_type & ~(kXmemHostAllocationTypeMask | kXmemPageModeMask);
     if (unsupported != 0) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 5)
+            std::fprintf(stderr, "[rt] diag: XMemVirtualAlloc unsupported bits=0x%lx size=%zu\n",
+                         static_cast<unsigned long>(unsupported), static_cast<size_t>(size));
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -795,7 +803,16 @@ constexpr DWORD kMemGraphics = 0x10000000;
 constexpr DWORD kMemTitle = 0x40000000;
 
 LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_type, DWORD protect) {
-    LPVOID result = VirtualAlloc(address, size, allocation_type & ~(kMemGraphics | kMemTitle), host_protect(protect));
+    const DWORD cleaned_type = allocation_type & ~(kMemGraphics | kMemTitle | kXmemPageModeMask);
+    LPVOID result = VirtualAlloc(address, size, cleaned_type, host_protect(protect));
+    if (!result) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[rt] diag: TitleVirtualAlloc FAILED addr=%p size=%zu type=0x%lx->0x%lx prot=0x%lx err=%lu\n",
+                         address, static_cast<size_t>(size), static_cast<unsigned long>(allocation_type),
+                         static_cast<unsigned long>(cleaned_type), static_cast<unsigned long>(protect),
+                         static_cast<unsigned long>(GetLastError()));
+    }
     if (result) leonida::title_va_aliases().add_title_memory(reinterpret_cast<uintptr_t>(result), size);
     return result;
 }

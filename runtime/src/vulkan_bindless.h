@@ -305,6 +305,9 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
     grow(samplers, std::max(samplers, std::min(max_samplers, creatable)), growth_headroom, set_limit);
     grow(images, std::max(images, max_2d_images), growth_headroom, set_limit);
     grow(storage, std::max(storage, max_storage_indices), growth_headroom, set_limit);
+    grow(counts[sampled_binding(ImageDimension::dim_2d_array)], 8192u, growth_headroom, set_limit);
+    grow(counts[sampled_binding(ImageDimension::dim_3d)], 2048u, growth_headroom, set_limit);
+    grow(counts[sampled_binding(ImageDimension::dim_1d)], 2048u, growth_headroom, set_limit);
     apply(true);
     return full;
 }

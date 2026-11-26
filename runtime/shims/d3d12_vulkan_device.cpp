@@ -1133,10 +1133,10 @@ struct DeviceState {
     std::uint64_t title_window_cap = 64ull << 20;
 
     // Called through title_va_aliases().resolve for an address with no copy yet. False: not the title's memory.
-    bool resolve_title_memory(std::uint64_t va, std::uint64_t bytes, std::uint64_t& out) {
+    bool resolve_title_memory(std::uint64_t va, std::uint64_t bytes, std::uint64_t& out, bool skip_va_check = false) {
         out = va;
         if (!arena.mapped || va < arena.size || !context) return false;
-        if (context->knows_buffer_va(va)) return false;  // an upload or readback buffer's biased VA, say
+        if (!skip_va_check && context->knows_buffer_va(va)) return false;  // an upload or readback buffer's biased VA, say
         auto& aliases = leonida::title_va_aliases();
         // Only the title's own memory gets a copy (xmem's ranges): an address anywhere else, the runtime's or a host
         // DLL's memory included, is left as it was and counted.
@@ -2973,7 +2973,33 @@ public:
     // Buffers only, as on D3D12; textures have no GPU VA (images are reached through descriptors). An acceleration
     // structure reports its real device address (instance descriptors and builds hand it to the driver); other
     // buffers report their console VA into the GPU address arena.
-    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return accel_ ? gpu_va_ : va_; }
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override {
+        if (accel_) return gpu_va_;
+        if (va_) return va_;
+        if (image_) {
+            std::lock_guard lock(cpu_maps_mutex_);
+            if (!va_) {
+                Region r{};
+                std::size_t bytes = 65536;
+                if (region(0, nullptr, r)) {
+                    const std::uint64_t row = (r.row_bytes + 255u) & ~255ull;
+                    const std::uint64_t mip0 = row * std::max<std::uint32_t>(1u, r.rows) * std::max<std::uint32_t>(1u, r.slices);
+                    const std::uint64_t total = (desc_.MipLevels > 1 ? mip0 * 2 : mip0) *
+                                                std::max<std::uint32_t>(1u, binding_.volume ? 1u : desc_.DepthOrArraySize);
+                    bytes = static_cast<std::size_t>(std::max<std::uint64_t>(total, 65536ull));
+                }
+                cpu_va_backing_.assign(bytes, 0);
+                va_ = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cpu_va_backing_.data());
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr, "[rt] diag: Texture::GetGPUVirtualAddress allocated %zu B at 0x%llx (w=%llu h=%u fmt=%d)\n",
+                                 bytes, static_cast<unsigned long long>(va_),
+                                 static_cast<unsigned long long>(desc_.Width), desc_.Height, int(desc_.Format));
+            }
+            return va_;
+        }
+        return 0;
+    }
 
     //
     // The node masks read back as the one node of a single adapter (0 becomes 1), and the heap flags as the runtime
@@ -3013,17 +3039,57 @@ public:
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* read, void** data) override {
         if (image_) {
             VkImageSubresourceRange range{};
-            return !data && cpu_visible() && subresource != leonida::all_subresources &&
-                           leonida::image_range(binding_, subresource, range)
-                       ? S_OK
-                       : E_INVALIDARG;
+            if (subresource == leonida::all_subresources || !leonida::image_range(binding_, subresource, range) ||
+                (!data && !cpu_visible())) {
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr, "[rt] diag: Resource::Map(image) FAILED sub=%u data=%p cpu_vis=%d w=%llu h=%u fmt=%d\n",
+                                 subresource, static_cast<void*>(data), int(cpu_visible()),
+                                 static_cast<unsigned long long>(desc_.Width), desc_.Height, int(desc_.Format));
+                return E_INVALIDARG;
+            }
+            if (!data) return S_OK;
+            Region r{};
+            if (!region(subresource, nullptr, r)) return E_INVALIDARG;
+            const UINT row_pitch = static_cast<UINT>((r.row_bytes + 255u) & ~255ull);
+            const UINT slice_pitch = static_cast<UINT>(std::uint64_t(row_pitch) * r.rows);
+            const std::size_t total = std::size_t(slice_pitch) * std::max(1u, r.slices);
+            std::lock_guard lock(cpu_maps_mutex_);
+            auto& entry = cpu_maps_[subresource];
+            if (entry.bytes.size() != total) {
+                entry.bytes.assign(total, 0);
+                entry.row_pitch = row_pitch;
+                entry.slice_pitch = slice_pitch;
+            }
+            *data = entry.bytes.data();
+            return S_OK;
         }
-        if (!mapped_ || subresource != 0) return E_INVALIDARG;
+        if (!mapped_ || subresource != 0) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[rt] diag: Resource::Map(buf) FAILED sub=%u mapped=%p w=%llu\n",
+                             subresource, mapped_, static_cast<unsigned long long>(desc_.Width));
+            return E_INVALIDARG;
+        }
         if (read && read->Begin < read->End && read->End > desc_.Width) return E_INVALIDARG;
         if (data) *data = mapped_;
         return S_OK;
     }
-    void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
+    void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* written) override {
+        if (!image_) return;
+        if (written && written->Begin == written->End) return;
+        std::vector<std::uint8_t> copy;
+        UINT row_pitch = 0, slice_pitch = 0;
+        {
+            std::lock_guard lock(cpu_maps_mutex_);
+            auto it = cpu_maps_.find(subresource);
+            if (it == cpu_maps_.end() || it->second.bytes.empty()) return;
+            copy = it->second.bytes;
+            row_pitch = it->second.row_pitch;
+            slice_pitch = it->second.slice_pitch;
+        }
+        cpu_copy(true, subresource, nullptr, copy.data(), row_pitch, slice_pitch, true);
+    }
 
     // CPU copies into and out of a texture subresource. D3D12 completes them before returning and leaves it to
     // the application to keep the GPU off the subresource meanwhile, so a blocking copy is the whole contract.
@@ -3080,14 +3146,14 @@ private:
     }
 
     HRESULT cpu_copy(bool write, UINT subresource, const D3D12_BOX* box, void* data, UINT row_pitch,
-                     UINT depth_pitch) {
+                     UINT depth_pitch, bool allow_default = false) {
         if (!image_ || !data) return E_INVALIDARG;
         Region r{};
         if (!region(subresource, box, r)) return E_INVALIDARG;
         if (!r.rows || !r.slices) return S_OK;  // an empty box: nothing to copy
         // The pitches are not checked, as on the host runtime: rows or slices that overlap (a pitch smaller than a
         // row, or 0) are copied in order, row by row and slice by slice, so on a read the last one wins.
-        if (!cpu_visible())
+        if (!allow_default && !cpu_visible())
             log_once(write ? "WriteToSubresource on a texture outside a CPU-visible heap; heap type"
                            : "ReadFromSubresource on a texture outside a CPU-visible heap; heap type",
                      heap_.Type);
@@ -3274,6 +3340,14 @@ private:
     std::vector<DXGI_FORMAT> castable_formats_;  // the same list as the application gave it
     bool r9g9b9e5_as_r32_uint_ = false;
     bool a8_as_alpha_ = false;
+    struct CpuMapBuffer {
+        std::vector<std::uint8_t> bytes;
+        UINT row_pitch = 0;
+        UINT slice_pitch = 0;
+    };
+    std::mutex cpu_maps_mutex_;
+    std::unordered_map<UINT, CpuMapBuffer> cpu_maps_;
+    std::vector<std::uint8_t> cpu_va_backing_;
     std::uint64_t image_address_ = 0;  // what a T# names the texture by
     bool rgb96_ = false;
     VkImageAspectFlags aspects_ = 0;
@@ -3880,8 +3954,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
             D3D12_DEPTH_STENCIL_DESC1 d{};
             take(d);
             if (ok && d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
+                log_once("depth-bounds tests ignored (PSO accepted without depth bounds); stream subobject", int(type));
             }
             g.DepthStencilState = {d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask,
                                    d.StencilWriteMask, d.FrontFace, d.BackFace};
@@ -3892,8 +3965,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
             take(d);
             if (!ok) break;
             if (d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
+                log_once("depth-bounds tests ignored (PSO accepted without depth bounds); stream subobject", int(type));
             }
             // Separate front and back stencil masks are not modelled (one read and one write mask per PSO).
             if (d.StencilEnable && (d.FrontFace.StencilReadMask != d.BackFace.StencilReadMask ||
@@ -5844,6 +5916,20 @@ public:
                                                                   info.xdxr_acceleration_structures &&
                                                                       info.buffer_device_address);
         state_.context->set_before_execute([this] { state_.refresh_shadows(); });
+        state_.context->set_title_buffer_fallback(
+            [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
+                if (!state_.arena.buffer || !state_.arena.size) return false;
+                auto& aliases = leonida::title_va_aliases();
+                std::uint64_t mapped_va = aliases.shader_va(va);
+                if (mapped_va == va) {
+                    state_.resolve_title_memory(va, size ? size : 4096u, mapped_va, true);
+                }
+                if (mapped_va == va || mapped_va >= state_.arena.size) return false;
+                buffer = state_.arena.buffer;
+                offset = mapped_va;
+                size = std::min<std::uint64_t>(size, state_.arena.size - mapped_va);
+                return true;
+            });
         {
             char text[16] = {};
             size_t length = 0;
@@ -7489,6 +7575,12 @@ public:
                 view.first_layer = desc->Texture2DArray.FirstArraySlice;
                 view.layer_count = desc->Texture2DArray.ArraySize;
                 view.plane = desc->Texture2DArray.PlaneSlice;
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                view.type = leonida::gfx10::ImageType::image_3d;
+                view.first_mip = desc->Texture3D.MipSlice;
+                view.first_layer = desc->Texture3D.FirstWSlice;
+                view.layer_count = desc->Texture3D.WSize;
                 break;
             default:
                 log_once("unordered-access view dimension not supported:", desc->ViewDimension);
@@ -10701,6 +10793,15 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &host_memory};
         vkGetPhysicalDeviceProperties2(info.physical, &properties);
         info.host_pointer_alignment = host_memory.minImportedHostPointerAlignment;
+        // Local diag: on amdgpu a host import is an ANONONLY userptr; a title that later maps a file-backed view
+        // (Wine sections) over the range makes every submit naming it fail with -EPERM ("CS rejected (-1)").
+        char no_import[8] = {};
+        size_t no_import_len = 0;
+        if (getenv_s(&no_import_len, no_import, "LEONIDA_NO_HOST_IMPORT") == 0 && no_import_len > 1 &&
+            no_import[0] != '0') {
+            std::fprintf(stderr, "[rt] d3d12: LEONIDA_NO_HOST_IMPORT: VK_EXT_external_memory_host disabled\n");
+            info.host_pointer_alignment = 0;
+        }
     }
 
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enable12};

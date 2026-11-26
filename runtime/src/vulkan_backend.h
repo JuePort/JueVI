@@ -978,13 +978,16 @@ public:
         // buffer as out of bounds, which is no reason to drop the submission.
         replay_.buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
             BufferVaIndex<ResourceId>::Hit hit{};
-            if (!buffer_vas_.find(va, hit, size)) return false;  // prefers an aliasing buffer that holds all of it
-            const ResourceBinding* b = resolve(hit.id);
-            if (!b) return false;
-            buffer = b->buffer;
-            offset = b->buffer_offset + (va - b->va);
-            size = std::min<std::uint64_t>(size, b->size - (va - b->va));
-            return true;
+            if (buffer_vas_.find(va, hit, size)) {  // prefers an aliasing buffer that holds all of it
+                const ResourceBinding* b = resolve(hit.id);
+                if (!b) return false;
+                buffer = b->buffer;
+                offset = b->buffer_offset + (va - b->va);
+                size = std::min<std::uint64_t>(size, b->size - (va - b->va));
+                return true;
+            }
+            if (title_buffer_fallback_) return title_buffer_fallback_(va, size, buffer, offset);
+            return false;
         };
         // Host reads of small CPU-written inputs. Unlike buffer_at, the whole range must be in one CPU-writable
         // mapping: a partial read would see bytes the application has not written through the D3D12 API. The
@@ -1397,6 +1400,10 @@ public:
     // before any lock here is taken: the device re-copies its slot-133 shadow buffers from the title's pages there.
     // Set once, before the first queue exists.
     void set_before_execute(std::function<void()> before) { before_execute_ = std::move(before); }
+    void set_title_buffer_fallback(
+        std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> fn) {
+        title_buffer_fallback_ = std::move(fn);
+    }
 
     void set_bindless_prepare(std::function<bool(VkCommandBuffer)> prepare) {
         std::unique_lock lock(resource_mutex_);
@@ -1703,6 +1710,7 @@ private:
         resolve_passes_;
     std::map<std::tuple<VkImage, VkImage, VkImageView, VkImageView, VkRenderPass>, VkFramebuffer> resolve_framebuffers_;
     std::function<void()> before_execute_;
+    std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> title_buffer_fallback_;
     std::function<bool(VkCommandBuffer)> bindless_prepare_;
     std::function<VkDescriptorSet()> bindless_current_;
     bool bindless_upload_pending_ = false;  // tracker_mutex_
@@ -2340,7 +2348,19 @@ private:
         bool has_queries = false;
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto result = prepare(*lists[i], resolve, replay, prepared[i], can_resolve_occlusion);
-            if (result != ReplayResult::success) return result;
+            if (result != ReplayResult::success) {
+                static std::atomic<int> diag_prep_fail{0};
+                if (diag_prep_fail.fetch_add(1, std::memory_order_relaxed) < 10) {
+                    std::fprintf(stderr, "[rt] diag: prepare() failed result=%d list_cmds=%zu prepared_cmds=%zu\n",
+                                 int(result), lists[i]->commands().size(), prepared[i].commands.size());
+                    if (prepared[i].commands.size() <= lists[i]->commands().size() && !prepared[i].commands.empty()) {
+                        const std::size_t idx = prepared[i].commands.size() - 1;
+                        std::fprintf(stderr, "[rt] diag: failing cmd idx=%zu variant_index=%zu\n",
+                                     idx, lists[i]->commands()[idx].index());
+                    }
+                }
+                return result;
+            }
             if (prepared[i].segment_count > UINT32_MAX - segments ||
                 prepared[i].statistics_segment_count > UINT32_MAX - statistics_segments)
                 return ReplayResult::unsupported;
@@ -3121,6 +3141,10 @@ private:
             submit.signalSemaphoreCount = signal_count;
             submit.pSignalSemaphores = signals;
             res = context_.vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
+            if (res != VK_SUCCESS) {
+                std::fprintf(stderr, "[rt] diag: vkQueueSubmit failed VkResult=%d cb=%p waits=%zu signals=%u\n",
+                             int(res), static_cast<void*>(command_buffer), values.size(), signal_count);
+            }
             if (res == VK_SUCCESS) {
                 context_.record_submit_locked(progress_, ticket);
                 if (signals_fence) context_.holds().signaled(fence, value);
