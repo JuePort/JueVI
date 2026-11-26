@@ -19,6 +19,8 @@
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
 #include "../shims/d3d12_com.h"
+#include "../shims/d3d12_com_object.h"
+#include "../shims/d3d12_slot133_diag.h"
 #include "../shims/d3d12_xs_device.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/shader_library.h"
@@ -28,6 +30,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <new>
+#include <string>
 #include <vector>
 
 #ifndef LEONIDA_TEST_CS_SPV
@@ -178,6 +182,16 @@ int check_kind(Context& c, const char* kind, DWORD protect, int& checks) {
                                                               IID_PPV_ARGS(&title.p))));
     EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(c.inner, other_pages, desc, 0xFFFFFFFFu,
                                                               IID_PPV_ARGS(&other.p))));
+    {
+        Ref<IUnknown> unk;
+        EXPECT(SUCCEEDED(title->QueryInterface(IID_PPV_ARGS(&unk.p))) && unk.p != nullptr);
+        Ref<ID3D12Resource> res_again;
+        EXPECT(SUCCEEDED(title->QueryInterface(IID_PPV_ARGS(&res_again.p))) && res_again.p == title.p);
+        static constexpr GUID kUnknownIid{0x11111111, 0x2222, 0x3333, {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb}};
+        void* bogus = reinterpret_cast<void*>(0x1);
+        EXPECT(title->QueryInterface(kUnknownIid, &bogus) == E_NOINTERFACE && bogus == nullptr);
+        checks += 3;
+    }
     EXPECT(title->GetGPUVirtualAddress() == title_va);  // the title keeps its own VA
     const std::uint64_t shader_va = leonida::title_va_aliases().shader_va(title_va);
     EXPECT(shader_va != title_va);
@@ -455,9 +469,92 @@ int check_title_memory(Context& c, int& checks) {
     return 0;
 }
 
+struct MockDiagObject final : public rt::d3d12::Object<MockDiagObject, ID3D12Object, ID3D12Object> {
+    static constexpr GUID kTag{0x77777777, 0x6666, 0x5555, {0x44, 0x33, 0x22, 0x11, 0x00, 0xaa, 0xbb, 0xcc}};
+};
+
+std::string g_diag_trace_kind;
+std::string g_diag_trace_fields;
+
+void capture_slot133_trace(const char* kind, const char* json_fields) {
+    g_diag_trace_kind = kind ? kind : "";
+    g_diag_trace_fields = json_fields ? json_fields : "";
+}
+
+int check_slot133_com_diagnostics(int& checks) {
+    // 1. Slot133DiagScope push / nested override / restore
+    EXPECT(!rt::d3d12_xs::g_slot133_diag.active);
+    {
+        rt::d3d12_xs::Slot133DiagContext outer{};
+        outer.arg_mode = 5;
+        outer.stage = "outer_5arg";
+        outer.va = 0x12340000ull;
+        const rt::d3d12_xs::Slot133DiagScope outer_scope(outer);
+        EXPECT(rt::d3d12_xs::g_slot133_diag.active);
+        EXPECT(rt::d3d12_xs::g_slot133_diag.arg_mode == 5);
+        EXPECT(rt::d3d12_xs::g_slot133_diag.va == 0x12340000ull);
+        {
+            rt::d3d12_xs::Slot133DiagContext inner = rt::d3d12_xs::g_slot133_diag;
+            inner.arg_mode = 1;
+            inner.stage = "inner_host";
+            const rt::d3d12_xs::Slot133DiagScope inner_scope(inner);
+            EXPECT(rt::d3d12_xs::g_slot133_diag.active);
+            EXPECT(rt::d3d12_xs::g_slot133_diag.arg_mode == 1);
+            EXPECT(std::strcmp(rt::d3d12_xs::g_slot133_diag.stage, "inner_host") == 0);
+        }
+        EXPECT(rt::d3d12_xs::g_slot133_diag.active);
+        EXPECT(rt::d3d12_xs::g_slot133_diag.arg_mode == 5);
+        EXPECT(std::strcmp(rt::d3d12_xs::g_slot133_diag.stage, "outer_5arg") == 0);
+    }
+    EXPECT(!rt::d3d12_xs::g_slot133_diag.active);
+
+    // 2. Valid COM Object::verify_live_state & QueryInterface
+    auto* obj = new MockDiagObject();
+    obj->seal_expected_vptr();
+    EXPECT(obj->verify_live_state("diag_test_live"));
+    void* qi_out = nullptr;
+    EXPECT(SUCCEEDED(obj->QueryInterface(__uuidof(IUnknown), &qi_out)) && qi_out == obj);
+    static_cast<IUnknown*>(qi_out)->Release();
+    static constexpr GUID kBogusIid{0xdeadbeef, 0x1234, 0x5678, {0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78}};
+    qi_out = reinterpret_cast<void*>(0x1);
+    EXPECT(obj->QueryInterface(kBogusIid, &qi_out) == E_NOINTERFACE && qi_out == nullptr);
+
+    // 3. Corrupted vptr (0x3f8000003f800000) detection without crashing
+    const auto prev_fn = rt::d3d12_xs::g_slot133_trace_fn.exchange(&capture_slot133_trace, std::memory_order_acq_rel);
+    std::uint64_t orig_vptr = 0;
+    std::memcpy(&orig_vptr, static_cast<const void*>(obj), sizeof(orig_vptr));
+    const std::uint64_t bad_vptr = 0x3f8000003f800000ull;
+    std::memcpy(static_cast<void*>(obj), &bad_vptr, sizeof(bad_vptr));
+    g_diag_trace_kind.clear();
+    g_diag_trace_fields.clear();
+    EXPECT(!obj->verify_live_state("diag_test_bad_vptr", &kBogusIid, &qi_out, nullptr));
+    EXPECT(g_diag_trace_kind == "slot133_object_corrupt");
+    EXPECT(g_diag_trace_fields.find("0x3f8000003f800000") != std::string::npos);
+    std::memcpy(static_cast<void*>(obj), &orig_vptr, sizeof(orig_vptr));
+    obj->Release();
+
+    // 4. UAF kDeadMagic detection without crashing
+    alignas(MockDiagObject) unsigned char raw_storage[sizeof(MockDiagObject)]{};
+    auto* dead_obj = new (raw_storage) MockDiagObject();
+    dead_obj->seal_expected_vptr();
+    EXPECT(dead_obj->verify_live_state("diag_test_before_dtor"));
+    dead_obj->~MockDiagObject();
+    g_diag_trace_kind.clear();
+    g_diag_trace_fields.clear();
+    EXPECT(!dead_obj->verify_live_state("diag_test_dead_magic", &kBogusIid, &qi_out, nullptr));
+    EXPECT(g_diag_trace_kind == "slot133_object_corrupt");
+    EXPECT(g_diag_trace_fields.find("kDeadMagic") != std::string::npos);
+
+    rt::d3d12_xs::g_slot133_trace_fn.store(prev_fn, std::memory_order_release);
+    checks += 4;
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    int checks = 0;
+    if (check_slot133_com_diagnostics(checks)) return 1;
     vktest::Device d;
     const auto device_status = d.initialize();
     if (device_status == vktest::DeviceStatus::unavailable) {
@@ -480,7 +577,6 @@ int main() {
                  "\"uses_code_base\": true, \"wave64\": false}}";
     }
 
-    int checks = 0;
     {
         rt::d3d12::VulkanDeviceInfo info{};
         info.get_instance_proc = d.instance_proc;

@@ -10,7 +10,8 @@
 //   {"seq":6,"t":0.010,"kind":"unimplemented_call","import":"x.dll!Foo","caller":"a.dll+0x3f10"}   (first call only)
 //   {"seq":7,"t":0.011,"kind":"debug_string","text":"..."}
 //   {"seq":8,"t":0.020,"kind":"exception","code":"0xc0000005","at":"a.dll+0x4a00","access":"read","address":"0x0",
-//        "stack":["a.dll+0x4a00","a.dll+0x2210"]}
+//        "tid":1234,"regs":{"rax":"0x...","rcx":"0x...","rdx":"0x...","r8":"0x...","r9":"0x...","rsp":"0x...","rbp":"0x..."},
+//        "rcx_qword":"0x...","slot133":{...},"stack":["a.dll+0x4a00","a.dll+0x2210"]}
 //   {"seq":9,"t":0.030,"kind":"exit","code":0}
 //
 // The exception handler is vectored, logs and returns EXCEPTION_CONTINUE_SEARCH: it never changes what the process
@@ -30,9 +31,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 
+#include "d3d12_slot133_diag.h"
 #include "shims.h"
 
 namespace rt::startup_trace {
@@ -109,10 +112,77 @@ inline void event(const char* kind, const std::string& fields = {}) {
 }
 
 namespace detail {
+inline void emit_slot133_trace(const char* kind, const char* json_fields) {
+    if (!kind) return;
+    event(kind, json_fields ? std::string(json_fields) : std::string{});
+}
+
 constexpr DWORD kDbgPrint = 0x40010006;      // DBG_PRINTEXCEPTION_C
 constexpr DWORD kDbgPrintWide = 0x4001000A;  // DBG_PRINTEXCEPTION_WIDE_C
 constexpr DWORD kCppException = 0xE06D7363;  // MSVC throw: logged with its address, never its payload
 constexpr int kMaxFrames = 16;
+
+inline bool is_readable_protection(DWORD protect) noexcept {
+    if (!protect || (protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    switch (protect & 0xffu) {
+        case PAGE_READONLY:
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_canonical_user_span(uint64_t addr, size_t len) noexcept {
+    constexpr uint64_t kMin = 0x10000ull;
+    constexpr uint64_t kMax = 0x00007FFFFFFFFFFFull;
+    return len > 0 && addr >= kMin && addr <= kMax && (len - 1) <= (kMax - addr);
+}
+
+inline bool is_committed_readable_span(uint64_t addr, size_t len) noexcept {
+    if (!is_canonical_user_span(addr, len)) return false;
+    size_t got = 0;
+    while (got < len) {
+        const uint64_t cur = addr + got;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT || !is_readable_protection(mbi.Protect)) return false;
+        const uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        const uint64_t rsize = static_cast<uint64_t>(mbi.RegionSize);
+        if (cur < base || rsize == 0 || cur - base >= rsize) return false;
+        const uint64_t avail = rsize - (cur - base);
+        const size_t step = avail >= (len - got) ? (len - got) : static_cast<size_t>(avail);
+        if (step == 0) return false;
+        got += step;
+    }
+    return true;
+}
+
+// Separate destructor-free helper for TOCTOU defense-in-depth if another thread unmaps or protects the page.
+inline bool try_read_qword_volatile(uint64_t addr, uint64_t& out) noexcept {
+    uint8_t bytes[8]{};
+#ifdef _MSC_VER
+    __try {
+        const volatile uint8_t* p = reinterpret_cast<const volatile uint8_t*>(addr);
+        for (size_t i = 0; i < 8; ++i) bytes[i] = p[i];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    const volatile uint8_t* p = reinterpret_cast<const volatile uint8_t*>(addr);
+    for (size_t i = 0; i < 8; ++i) bytes[i] = p[i];
+#endif
+    std::memcpy(&out, bytes, sizeof(out));
+    return true;
+}
+
+inline bool safe_read_u64(uint64_t addr, uint64_t& out) noexcept {
+    return is_committed_readable_span(addr, 8) && try_read_qword_volatile(addr, out);
+}
 
 inline std::string stack_from(const CONTEXT& start_context) {
     CONTEXT c = start_context;
@@ -177,13 +247,47 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
             event("debug_string", "\"text\":" + quote(text));
         } else {
             std::string f = "\"code\":" + quote(hex(r.ExceptionCode)) +
-                            ",\"at\":" + quote(where(reinterpret_cast<uint64_t>(r.ExceptionAddress)));
+                            ",\"at\":" + quote(where(reinterpret_cast<uint64_t>(r.ExceptionAddress))) +
+                            ",\"tid\":" + std::to_string(GetCurrentThreadId());
             if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2) {
                 const auto op = r.ExceptionInformation[0];
                 f += ",\"access\":" + quote(op == 0 ? "read" : op == 1 ? "write" : "execute") +
                      ",\"address\":" + quote(hex(r.ExceptionInformation[1]));
             }
             if (r.ExceptionCode == kCppException) f += ",\"cpp\":true";
+#if defined(_M_X64) || defined(__x86_64__)
+            if (info.ContextRecord && r.ExceptionCode != kCppException) {
+                const CONTEXT& c = *info.ContextRecord;
+                f += ",\"regs\":{\"rax\":" + quote(hex(c.Rax)) +
+                     ",\"rcx\":" + quote(hex(c.Rcx)) +
+                     ",\"rdx\":" + quote(hex(c.Rdx)) +
+                     ",\"r8\":" + quote(hex(c.R8)) +
+                     ",\"r9\":" + quote(hex(c.R9)) +
+                     ",\"rsp\":" + quote(hex(c.Rsp)) +
+                     ",\"rbp\":" + quote(hex(c.Rbp)) + "}";
+                if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+                    uint64_t rcx_val = 0;
+                    if (safe_read_u64(c.Rcx, rcx_val)) f += ",\"rcx_qword\":" + quote(hex(rcx_val));
+                }
+            }
+#endif
+            const auto& s = rt::d3d12_xs::g_slot133_diag;
+            if (r.ExceptionCode != kCppException && s.active) {
+                f += ",\"slot133\":{\"arg_mode\":" + std::to_string(static_cast<unsigned>(s.arg_mode)) +
+                     ",\"stage\":" + quote(s.stage ? s.stage : "") +
+                     ",\"va\":" + quote(hex(s.va)) +
+                     ",\"dim\":" + std::to_string(s.dimension) +
+                     ",\"width\":" + std::to_string(s.width) +
+                     ",\"height\":" + std::to_string(s.height) +
+                     ",\"format\":" + std::to_string(s.format) +
+                     ",\"layout\":" + std::to_string(s.layout) +
+                     ",\"xbox_flags\":" + quote(hex(s.xbox_flags)) +
+                     ",\"pc_flags\":" + quote(hex(s.pc_flags)) +
+                     ",\"state\":" + quote(hex(s.state)) +
+                     ",\"riid\":" + quote(hex(reinterpret_cast<uint64_t>(s.riid))) +
+                     ",\"out\":" + quote(hex(reinterpret_cast<uint64_t>(s.out))) +
+                     ",\"resource\":" + quote(hex(reinterpret_cast<uint64_t>(s.resource))) + "}";
+            }
             if (info.ContextRecord) f += ",\"stack\":" + stack_from(*info.ContextRecord);
             event("exception", f);
         }
@@ -256,12 +360,14 @@ inline bool open(const wchar_t* path, int* error = nullptr) {
     }
     detail::veh = AddVectoredExceptionHandler(1, &detail::handler);
     detail::on.store(true, std::memory_order_release);
+    rt::d3d12_xs::g_slot133_trace_fn.store(&detail::emit_slot133_trace, std::memory_order_release);
     event("trace_open", "\"pid\":" + std::to_string(GetCurrentProcessId()));
     return true;
 }
 
 // Removes the handler and closes the file (tests and process exit via atexit).
 inline void close() {
+    rt::d3d12_xs::g_slot133_trace_fn.store(nullptr, std::memory_order_release);
     detail::on.store(false, std::memory_order_release);
     if (detail::veh) RemoveVectoredExceptionHandler(detail::veh);
     detail::veh = nullptr;

@@ -294,17 +294,19 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_link_options(int3_skip_test PRIVATE /OPT:NOREF)
 
   # Xbox DirectStorage (DStorageGetFactory under dstorage_xs.dll, xcrdapi.dll and dstorage.dll) over synthetic files:
-  # GAME: paths through the file shims, queues, status arrays, fences and errors. No GPU, no game data.
+  # GAME: paths through the file shims, physical pages through xmem, queues, status arrays, fences and errors.
   add_executable(dstorage_test
     test/dstorage_test.cpp
     shims/dstorage.cpp
     shims/file_system.cpp
+    shims/xmem.cpp
     shims/registry.cpp
   )
   target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
   target_compile_definitions(dstorage_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(dstorage_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(dstorage_test PRIVATE /OPT:NOREF)
+  target_link_libraries(dstorage_test PRIVATE psapi)
 
   # Offline WinHTTP for mapped images (the package's XCurl.dll and libHttpClient.GDK.dll); no network is touched.
   add_executable(winhttp_offline_test

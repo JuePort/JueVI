@@ -464,6 +464,30 @@ int main() {
         EXPECT(rt::d3d12::bindless_hash_lookup(device.p, key_a) == index_a);
         EXPECT(rt::d3d12::bindless_hash_lookup(device.p, key_s) == index_s);
 
+        // A console video decoder can retain a plane pointer after the initial Unmap.
+        const D3D12_HEAP_PROPERTIES video_heap{
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+        auto plane_desc = texture_desc;
+        plane_desc.Format = DXGI_FORMAT_R8_UNORM;
+        Ref<ID3D12Resource> plane;
+        EXPECT(SUCCEEDED(device->CreateCommittedResource(&video_heap, D3D12_HEAP_FLAG_NONE, &plane_desc,
+                                                         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&plane.p))));
+        void* video_plane = nullptr;
+        EXPECT(SUCCEEDED(plane->Map(0, nullptr, &video_plane)));
+        plane->Unmap(0, nullptr);
+        constexpr std::uint8_t values[] = {0xa7, 0x5c};
+        for (UINT i = 0; i < std::size(values); ++i) {
+            static_cast<std::uint8_t*>(video_plane)[0] = values[i];
+            queue->ExecuteCommandLists(1, lists2);
+            EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::success);
+            EXPECT(SUCCEEDED(queue->Signal(fence.p, 3 + i)));
+            EXPECT(SUCCEEDED(fence->SetEventOnCompletion(3 + i, nullptr)));
+            std::array<std::uint8_t, texture_size * texture_size> plane_readback{};
+            EXPECT(SUCCEEDED(plane->ReadFromSubresource(plane_readback.data(), texture_size, 0, 0, nullptr)));
+            EXPECT(plane_readback[0] == values[i] && plane_readback[1] == 0);
+        }
+        plane.reset();
+
         for (auto& texture : textures) texture.reset();
         for (auto* r : {&upload, &readback, &readback2, &target}) r->reset();
         pso.reset();

@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -866,6 +867,8 @@ struct ReplayFunctions {
     // cut to what the buffer holds from there: vertex and index views use what fits, WriteBufferImmediate needs all
     // of it.
     std::function<bool(std::uint64_t va, std::uint64_t& size, VkBuffer&, VkDeviceSize&)> buffer_at;
+    // Vertex and index inputs may use a contiguous shadow of title memory.
+    decltype(buffer_at) input_buffer_at;
     // Host bytes for a whole console VA range; `not_cpu_written` when it names GPU-writable memory. For small
     // CPU-written inputs, such as the pointer list of an ARRAY_OF_POINTERS TLAS build.
     std::function<HostReadStatus(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*&)> host_at;
@@ -2171,6 +2174,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         if (!p.pipeline) return ReplayResult::unsupported;
     }
 
+    const auto& input_buffer_at = vk.input_buffer_at ? vk.input_buffer_at : vk.buffer_at;
     // An unbound vertex-buffer slot reads zeros, as in D3D12: the zero page with stride 0. Per-instance slots with
     // step rate 0 also take stride 0, so every instance reads element 0.
     for (std::uint32_t slot = 0; slot < 32; ++slot) {
@@ -2191,7 +2195,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         }
         const VertexBufferView& view = draw.views->vertex_buffers[slot];
         std::uint64_t size = view.size;
-        if (!vk.buffer_at(view.va, size, p.vertex_buffers[slot], p.vertex_offsets[slot])) {
+        if (!input_buffer_at(view.va, size, p.vertex_buffers[slot], p.vertex_offsets[slot])) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
                 std::fprintf(stderr, "[rt] diag: prepare_draw unresolved: vb slot=%u va=0x%llx size=%llu\n",
@@ -2214,7 +2218,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
             p.index_offset = vk.zero_offset;
         } else {
             std::uint64_t size = draw.index.size;
-            if (!vk.buffer_at(draw.index.va, size, p.index_buffer, p.index_offset)) {
+            if (!input_buffer_at(draw.index.va, size, p.index_buffer, p.index_offset)) {
                 static std::atomic<int> logged{0};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
                     std::fprintf(stderr, "[rt] diag: prepare_draw unresolved: ib va=0x%llx size=%llu\n",
@@ -2222,6 +2226,21 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
                                  static_cast<unsigned long long>(draw.index.size));
                 return ReplayResult::unresolved_resource;
             }
+        }
+    }
+    if (draw.indexed && draw.count > 100) {
+        static std::atomic<int> diag_ui_draw{0};
+        const int n = diag_ui_draw.fetch_add(1, std::memory_order_relaxed);
+        if (n < 10) {
+            const ResourceId rt0 = !p.colors.empty() ? p.colors[0].id : 0;
+            const std::uint32_t rt_w = !p.colors.empty() ? p.colors[0].binding.width : 0;
+            const std::uint32_t rt_h = !p.colors.empty() ? p.colors[0].binding.height : 0;
+            const VkFormat rt_fmt = !p.colors.empty() ? p.colors[0].binding.format : VK_FORMAT_UNDEFINED;
+            std::fprintf(stderr,
+                         "[rt] diag: UI_DRAW #%d idx=%u rt0=%llu (%ux%u vkfmt=%d) unbound=0x%x vbs=%zu ib_va=0x%llx ib_off=%llu bindless=%p\n",
+                         n, draw.count, static_cast<unsigned long long>(rt0), rt_w, rt_h, int(rt_fmt), unbound,
+                         p.vertex_buffers.size(), static_cast<unsigned long long>(draw.index.va),
+                         static_cast<unsigned long long>(p.index_offset), static_cast<void*>(pipeline->bindless_set));
         }
     }
     return ReplayResult::success;

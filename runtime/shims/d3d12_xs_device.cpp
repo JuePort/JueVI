@@ -25,6 +25,7 @@
 // for a trace that disagrees. The frame-event calls answer from a per-device token counter: there is no vblank source
 // behind the device before a presenter exists, so WaitFrameEventX returns at once with a fresh non-zero token.
 #include "d3d12_xs_device.h"
+#include "d3d12_slot133_diag.h"
 #include "d3d12_trace.h"
 #include "d3d12_xs_alloc_size.h"
 #include "d3d12_xs_desc_clean.h"
@@ -137,6 +138,7 @@ struct DescriptorRange {
     const HeapProxy* heap;
     UINT stride;  // the layer's descriptor increment for the heap's type (slot 15), which sized the backing
     bool mirror;  // the layer's handles in the range are readable memory: device writes are copied to the backing
+    bool shader_visible;
 };
 
 // Immortal: late COM Release calls during process teardown may still unregister a heap or check the table.
@@ -152,6 +154,35 @@ std::vector<DescriptorRange>& descriptor_ranges() {
 
 std::atomic<std::size_t> g_custom_range_count{0};
 
+std::mutex& placed_textures_mutex() {
+    static auto* m = new std::mutex;
+    return *m;
+}
+std::unordered_map<std::uint64_t, ID3D12Resource*>& placed_textures() {
+    static auto* map = new std::unordered_map<std::uint64_t, ID3D12Resource*>;
+    return *map;
+}
+void register_placed_texture(std::uint64_t va, ID3D12Resource* res) {
+    if (!va || !res) return;
+    res->AddRef();
+    ID3D12Resource* old = nullptr;
+    {
+        std::lock_guard lock(placed_textures_mutex());
+        auto& slot = placed_textures()[va];
+        old = slot;
+        slot = res;
+    }
+    if (old) old->Release();
+}
+ID3D12Resource* find_placed_texture(std::uint64_t va) {
+    if (!va) return nullptr;
+    std::lock_guard lock(placed_textures_mutex());
+    auto it = placed_textures().find(va);
+    if (it == placed_textures().end() || !it->second) return nullptr;
+    it->second->AddRef();
+    return it->second;
+}
+
 std::mutex& heap_alloc_mutex() {
     static auto* m = new std::mutex;
     return *m;
@@ -160,6 +191,7 @@ std::mutex& heap_alloc_mutex() {
 DescriptorHeapBackingAlloc g_heap_alloc = nullptr;
 DescriptorHeapBackingFree g_heap_free = nullptr;
 bool g_heap_alloc_explicit = false;
+std::atomic<DescriptorHeapMirrorHook> g_heap_mirror_hook{nullptr};
 
 // True when [start, start + size) is committed memory that can be read. A PC driver's CPU descriptor handle may be
 // an opaque value rather than an address; the D3D12 layer's handles are addresses into its heap's storage.
@@ -177,21 +209,44 @@ bool readable_memory(SIZE_T start, SIZE_T size) {
     return true;
 }
 
+bool probe_readable_endpoints(SIZE_T start, SIZE_T size) {
+    if (start < 0x10000 || size == 0 || start > (std::numeric_limits<SIZE_T>::max)() - size) return false;
+    __try {
+        volatile std::uint8_t a = *reinterpret_cast<const volatile std::uint8_t*>(start);
+        volatile std::uint8_t b = *reinterpret_cast<const volatile std::uint8_t*>(start + size - 1);
+        (void)a;
+        (void)b;
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
 bool register_descriptor_range(const DeviceProxy* device, const HeapProxy* heap, SIZE_T custom_start,
-                               SIZE_T byte_size, SIZE_T real_start, UINT stride) {
+                               SIZE_T byte_size, SIZE_T real_start, UINT stride, bool shader_visible) {
     if (custom_start == 0 || byte_size == 0 || custom_start > (std::numeric_limits<SIZE_T>::max)() - byte_size)
         return false;
-    const bool mirror = stride != 0 && byte_size % stride == 0 && readable_memory(real_start, byte_size);
+    const bool mirror = stride != 0 && byte_size % stride == 0 &&
+                        (readable_memory(real_start, byte_size) || probe_readable_endpoints(real_start, byte_size));
     if (!mirror) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "[rt] d3d12_xs: a title-backed descriptor heap's layer handles are not readable "
                                  "memory; device writes into it are not copied to the title's backing\n");
+    } else if (shader_visible) {
+        std::fprintf(stderr,
+                     "[rt] diag: mirrored shader-visible heap custom=0x%llx real=0x%llx size=%llu stride=%u\n",
+                     static_cast<unsigned long long>(custom_start), static_cast<unsigned long long>(real_start),
+                     static_cast<unsigned long long>(byte_size), stride);
+        if (auto hook = g_heap_mirror_hook.load(std::memory_order_acquire)) {
+            hook(reinterpret_cast<const void*>(custom_start), reinterpret_cast<void*>(real_start), byte_size);
+        }
     }
     try {
         std::lock_guard lock(descriptor_range_mutex());
         descriptor_ranges().push_back({custom_start, custom_start + byte_size, real_start, device, heap, stride,
-                                       mirror});
+                                       mirror, shader_visible});
         g_custom_range_count.store(descriptor_ranges().size(), std::memory_order_release);
         return true;
     } catch (const std::bad_alloc&) {
@@ -805,8 +860,9 @@ HRESULT create_heap_proxy(ID3D12DescriptorHeap* real, DeviceProxy* device, REFII
     proxy->custom_free = custom_free;
     proxy_add_ref(device);  // the heap keeps its Xbox-ABI device alive for GetDevice
 
+    const bool shader_visible = (real->GetDesc().Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
     if (custom_cpu_start != 0 && !register_descriptor_range(device, proxy, custom_cpu_start, custom_byte_size,
-                                                            real_cpu_start, custom_stride)) {
+                                                            real_cpu_start, custom_stride, shader_visible)) {
         delete proxy;
         proxy_release(device);
         return E_OUTOFMEMORY;
@@ -1403,18 +1459,27 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    const ULONGLONG present_begin = GetTickCount64();
     const HRESULT hr = state->xbox->PresentX(
         static_cast<UINT>(plane_count),
         reinterpret_cast<const rt::d3d12::XboxPresentPlaneParameters*>(planes),
         reinterpret_cast<const rt::d3d12::XboxPresentParameters*>(params));
     static std::atomic<std::uint64_t> present_count{0};
+    static std::atomic<std::uint64_t> present_sum_ms{0};
+    static const ULONGLONG present_start = GetTickCount64();
+    const ULONGLONG present_ms = GetTickCount64() - present_begin;
+    present_sum_ms.fetch_add(present_ms, std::memory_order_relaxed);
     const std::uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 5 || (n % 60) == 0 || FAILED(hr)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx\n",
+        std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx elapsed_ms=%llu\n",
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
-                     static_cast<unsigned long>(hr));
+                     static_cast<unsigned long>(hr), static_cast<unsigned long long>(GetTickCount64() - present_start));
     }
-    Sleep(4);  // cap unpaced PresentX loop (~200 fps) so background shader/asset loader threads keep CPU
+    if (n % 60 == 0)
+        std::fprintf(stderr, "[rt] profile: PresentX #%llu average wait %.2f ms\n",
+                     static_cast<unsigned long long>(n), double(present_sum_ms.exchange(0)) / 60);
+    // Only throttle presents that returned immediately. Vsync already paced the others.
+    if (present_ms < 4) Sleep(static_cast<DWORD>(4 - present_ms));
     return hr_to_u64(hr);
 }
 
@@ -2524,14 +2589,52 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
     note_slot(70);
     log_xbox_route_once(70, "CreateShaderResourceView from raw words", texture_words, view_desc, destination, 0, 0);
     if (!destination) return;
-    destination = translate_cpu_handle(self, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(destination)}).ptr;
+    const SIZE_T orig_dest = static_cast<SIZE_T>(destination);
+    destination = translate_cpu_handle(self, D3D12_CPU_DESCRIPTOR_HANDLE{orig_dest}).ptr;
 
     SrvWords shape{};
     const char* why = read_srv_words(texture_words, view_desc, shape);
     if (!why) {
-        if (shape.resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-            why = "a texture description (texture views are not built here)";
-        else if (shape.view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
+        if (shape.resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            ID3D12Resource* tex = find_placed_texture(shape.va);
+            bool created = false;
+            if (!tex) {
+                D3D12_RESOURCE_DESC pc_res = pc_resource_desc(shape.resource);
+                pc_res.Alignment = 0;
+                pc_res.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    static_cast<std::uint32_t>(pc_res.Flags) & ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+                const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                 D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+                if (SUCCEEDED(self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pc_res,
+                                                                  D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
+                                                                  IID_PPV_ARGS(&tex))) &&
+                    tex) {
+                    register_placed_texture(shape.va, tex);
+                    created = true;
+                }
+            }
+            if (tex) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC view = shape.view;
+                const auto vf = static_cast<std::uint32_t>(view.Format);
+                if (vf == 118 || vf == 119) view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                else if (vf == 120) view.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+                else if (vf == 116 || vf == 117) view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                self->real->CreateShaderResourceView(tex, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+                mirror_title_descriptors(self, orig_dest, 1);
+                tex->Release();
+                static std::atomic<int> tex_ok{0};
+                const int n = tex_ok.fetch_add(1, std::memory_order_relaxed);
+                if (n < 10)
+                    std::fprintf(stderr,
+                                 "[rt] diag: slot 70 TEX OK #%d (%s) %llux%ux%u fmt=%d view_dim=%d va=0x%llx\n",
+                                 n, created ? "lazy" : "placed",
+                                 static_cast<unsigned long long>(shape.resource.Width), shape.resource.Height,
+                                 unsigned(shape.resource.DepthOrArraySize), int(view.Format),
+                                 int(view.ViewDimension), static_cast<unsigned long long>(shape.va));
+                return;
+            }
+            why = "a texture description (could not resolve or create texture)";
+        } else if (shape.view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
             why = "arg2 is not a buffer view";
         else if (!shape.resource.Width)
             why = "no width";
@@ -2598,6 +2701,7 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
     view.Buffer.StructureByteStride = structured ? element_bytes : 0;
     view.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
     self->real->CreateShaderResourceView(resource, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+    mirror_title_descriptors(self, orig_dest, 1);
     resource->Release();
     static std::atomic<bool> logged_raw{false}, logged_typed{false}, logged_struct{false};
     auto& flag = raw ? logged_raw : (structured ? logged_struct : logged_typed);
@@ -3340,6 +3444,22 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, std::uint64_t va, cons
     D3D12_RESOURCE_DESC pc_desc = pc_resource_desc(*xbox_desc);
     const bool buffer = pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     pc_desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rt::d3d12_xs::Slot133DiagContext diag{};
+    diag.active = true;
+    diag.arg_mode = 6;
+    diag.stage = "6arg";
+    diag.va = va;
+    diag.dimension = static_cast<std::uint32_t>(pc_desc.Dimension);
+    diag.width = static_cast<std::uint64_t>(pc_desc.Width);
+    diag.height = static_cast<std::uint32_t>(pc_desc.Height);
+    diag.format = static_cast<std::uint32_t>(pc_desc.Format);
+    diag.layout = static_cast<std::uint32_t>(pc_desc.Layout);
+    diag.xbox_flags = xbox_flags;
+    diag.pc_flags = static_cast<std::uint32_t>(pc_desc.Flags);
+    diag.state = initial_state;
+    diag.riid = riid;
+    diag.out = out;
+    const rt::d3d12_xs::Slot133DiagScope diag_scope(diag);
     const bool clearable =
         !buffer && (pc_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
 
@@ -3567,6 +3687,22 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     } else if (static_cast<UINT>(pc_desc.Layout) != kLinearTextureLayout) {
         pc_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     }
+    rt::d3d12_xs::Slot133DiagContext diag{};
+    diag.active = true;
+    diag.arg_mode = 5;
+    diag.stage = "5arg";
+    diag.va = reinterpret_cast<std::uint64_t>(va);
+    diag.dimension = static_cast<std::uint32_t>(pc_desc.Dimension);
+    diag.width = static_cast<std::uint64_t>(pc_desc.Width);
+    diag.height = static_cast<std::uint32_t>(pc_desc.Height);
+    diag.format = static_cast<std::uint32_t>(pc_desc.Format);
+    diag.layout = static_cast<std::uint32_t>(pc_desc.Layout);
+    diag.xbox_flags = xbox_flags;
+    diag.pc_flags = static_cast<std::uint32_t>(pc_desc.Flags);
+    diag.state = state;
+    diag.riid = riid;
+    diag.out = out;
+    const rt::d3d12_xs::Slot133DiagScope diag_scope(diag);
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
@@ -3575,7 +3711,15 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
                      va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
                      xbox_flags, state);
     }
-    return handler(self->real, va, pc_desc, state, *riid, out);
+    const HRESULT hr = handler(self->real, va, pc_desc, state, *riid, out);
+    if (SUCCEEDED(hr) && pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && va && *out) {
+        ID3D12Resource* res = nullptr;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+            register_placed_texture(reinterpret_cast<std::uint64_t>(va), res);
+            res->Release();
+        }
+    }
+    return hr;
 }
 
 template <unsigned Slot>
@@ -3676,14 +3820,29 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             self, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2),
             reinterpret_cast<void**>(a3)));
     } else if constexpr (Slot == 133) {
-        const HRESULT hr = proxy_create_placed_resource_x(
+        const HRESULT hr5 = proxy_create_placed_resource_x(
             self, reinterpret_cast<void*>(a1), reinterpret_cast<const D3D12_RESOURCE_DESC*>(a2),
             static_cast<std::uint32_t>(a3), reinterpret_cast<const IID*>(a5), reinterpret_cast<void**>(a6));
-        if (SUCCEEDED(hr)) return hr_to_u64(hr);
-        return hr_to_u64(proxy_create_placed_resource_x(
-            self, a1, reinterpret_cast<const D3D12_RESOURCE_DESC*>(a2), static_cast<std::uint32_t>(a3),
+        if (SUCCEEDED(hr5)) return hr_to_u64(hr5);
+        const auto* desc = reinterpret_cast<const D3D12_RESOURCE_DESC*>(a2);
+        const HRESULT hr6 = proxy_create_placed_resource_x(
+            self, a1, desc, static_cast<std::uint32_t>(a3),
             reinterpret_cast<const D3D12_CLEAR_VALUE*>(a4), reinterpret_cast<const IID*>(a5),
-            reinterpret_cast<void**>(a6)));
+            reinterpret_cast<void**>(a6));
+        if (FAILED(hr6)) {
+            std::fprintf(stderr,
+                         "[rt] diag: slot 133 failed both 5-arg (hr=0x%08lx) and 6-arg (hr=0x%08lx) "
+                         "va=0x%llx desc=%p dim=%d width=%llu height=%u flags=0x%x state=0x%x riid=%p out=%p\n",
+                         static_cast<unsigned long>(hr5), static_cast<unsigned long>(hr6),
+                         static_cast<unsigned long long>(a1), static_cast<const void*>(desc),
+                         desc ? static_cast<int>(desc->Dimension) : -1,
+                         desc ? static_cast<unsigned long long>(desc->Width) : 0ull,
+                         desc ? static_cast<unsigned>(desc->Height) : 0u,
+                         desc ? static_cast<unsigned>(desc->Flags) : 0u,
+                         static_cast<unsigned>(a3), reinterpret_cast<const void*>(a5),
+                         reinterpret_cast<const void*>(a6));
+        }
+        return hr_to_u64(hr6);
     } else if constexpr (Slot == kCreateCommittedResource3X) {
         return hr_to_u64(proxy_create_committed_resource3_x(self, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
     } else if constexpr (Slot == 70) {
@@ -4230,6 +4389,10 @@ void reset_device_proxy_stats() {
     reset_child_stats<ChildKind::queue>();
     reset_child_stats<ChildKind::fence>();
     reset_child_stats<ChildKind::allocator>();
+}
+
+void set_descriptor_heap_mirror_hook(DescriptorHeapMirrorHook hook) {
+    g_heap_mirror_hook.store(hook, std::memory_order_release);
 }
 
 }  // namespace rt::d3d12_xs

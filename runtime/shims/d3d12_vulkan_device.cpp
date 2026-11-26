@@ -14,11 +14,14 @@
 #include "d3d12_com_object.h"
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
+#include "d3d12_slot133_diag.h"
 #include "dxgi_com.h"
 #include "../src/arena_size.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
 #include "../src/rect_list_geometry.h"
+extern "C" void leonida_diag_note_4k_rt(std::uint64_t id, void* res);
+extern "C" void leonida_diag_note_video_upload();
 #include "../src/uav_clear.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
@@ -57,6 +60,7 @@
 #include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <cwchar>
 #include <smmintrin.h>
 #include <vector>
@@ -212,7 +216,8 @@ public:
     std::uint64_t faults() const { return faults_.load(std::memory_order_relaxed); }
 
     // Brings the shadow up to date with the pages. Returns the bytes copied from them.
-    std::size_t refresh() {
+    std::size_t refresh(std::chrono::steady_clock::duration* planning = nullptr) {
+        const auto start = planning ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         jobs_.clear();
         const std::uint64_t generation = leonida::title_page_aliases::generation();
         AcquireSRWLockExclusive(&lock_);
@@ -284,6 +289,7 @@ public:
             at = next;
         }
         ReleaseSRWLockExclusive(&lock_);
+        if (planning) *planning += std::chrono::steady_clock::now() - start;
         // The copies run without the lock: a write that faults meanwhile is let through and copied next time.
         std::size_t copied = 0;
         for (const Job& job : jobs_) {
@@ -990,6 +996,8 @@ std::filesystem::path configured_shader_directory() {
 }
 
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
+class Resource;
+
 struct DeviceState {
     VulkanDeviceInfo info;
     std::vector<std::uint32_t> families;
@@ -1075,33 +1083,45 @@ struct DeviceState {
     // (ShadowPages). The first refresh and then every 4096th are logged with what they cost.
     std::mutex shadow_mutex;  // nothing else is taken under it but the ShadowPages' own locks
     std::vector<ShadowPagesPtr> shadows;
+    std::vector<ShadowPagesPtr> descriptor_shadows;
     std::uint64_t shadow_submissions = 0;
     std::uint64_t shadow_bytes = 0;     // copied since the last log line
     double shadow_ms = 0;               // spent since the last log line
+    std::chrono::steady_clock::duration shadow_planning{};
     std::uint64_t shadow_faults = 0;    // the write faults counted at the last log line
 
     void add_shadow(ShadowPagesPtr pages) {
         std::lock_guard lock(shadow_mutex);
         shadows.push_back(std::move(pages));
     }
+    void add_descriptor_shadow(ShadowPagesPtr pages) {
+        std::lock_guard lock(shadow_mutex);
+        descriptor_shadows.push_back(std::move(pages));
+    }
+    void refresh_descriptor_shadows() {
+        std::lock_guard lock(shadow_mutex);
+        for (const ShadowPagesPtr& s : descriptor_shadows) s->refresh();
+    }
     void remove_shadow(const std::uint8_t* mapped) {
         std::lock_guard lock(shadow_mutex);
         std::erase_if(shadows, [mapped](const ShadowPagesPtr& s) { return s->shadow() == mapped; });
     }
     void refresh_shadows() {
-        constexpr std::uint64_t kLogEvery = 4096;
+        static const bool profile = std::getenv("LEONIDA_VIDEO_PROFILE") != nullptr;
+        const std::uint64_t log_every = profile ? 120 : 4096;
         std::lock_guard lock(shadow_mutex);
         if (shadows.empty()) return;
         const auto start = std::chrono::steady_clock::now();
         std::uint64_t copied = 0;
-        for (const ShadowPagesPtr& s : shadows) copied += s->refresh();
+        for (const ShadowPagesPtr& s : shadows) copied += s->refresh(profile ? &shadow_planning : nullptr);
         shadow_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         shadow_bytes += copied;
         ++shadow_submissions;
-        if (shadow_submissions != 1 && shadow_submissions % kLogEvery) return;
+        if (shadow_submissions != 1 && shadow_submissions % log_every) return;
         std::uint64_t size = 0, faults = 0;
         for (const ShadowPagesPtr& s : shadows) size += s->size(), faults += s->faults();
-        const std::uint64_t count = shadow_submissions == 1 ? 1 : kLogEvery;
+        const std::uint64_t count = shadow_submissions == 1 ? 1
+            : shadow_submissions == log_every ? log_every - 1 : log_every;
         std::fprintf(stderr,
                      "[rt] d3d12: slot-133 shadow buffers (%llu KiB): submissions %llu-%llu copied %.1f KiB each "
                      "from the title's pages in %.3f ms on average, %llu write faults\n",
@@ -1110,8 +1130,12 @@ struct DeviceState {
                      static_cast<unsigned long long>(shadow_submissions), double(shadow_bytes) / 1024.0 / double(count),
                      shadow_ms / double(count),
                      static_cast<unsigned long long>(faults >= shadow_faults ? faults - shadow_faults : faults));
+        if (profile)
+            std::fprintf(stderr, "[rt] profile: title shadow planning %.3f ms/batch\n",
+                         std::chrono::duration<double, std::milli>(shadow_planning).count() / double(count));
         shadow_bytes = 0;
         shadow_ms = 0;
+        shadow_planning = {};
         shadow_faults = faults;
     }
 
@@ -1129,6 +1153,12 @@ struct DeviceState {
     static constexpr std::uint64_t kTitleWindowMax = 16ull << 20;  // the most one address pulls in
     std::mutex title_window_mutex;  // taken before shadow_mutex, never under it
     std::vector<TitleWindow> title_windows;
+    struct TitleInputWindow {
+        std::uint64_t start;
+        std::uint64_t size;
+        VkDeviceSize offset;
+    };
+    std::vector<TitleInputWindow> title_input_windows;
     std::uint64_t title_window_bytes = 0;
     std::uint64_t title_window_cap = 64ull << 20;
 
@@ -1192,6 +1222,50 @@ struct DeviceState {
         return true;
     }
 
+    // An input view can straddle shader aliases, which can reside at unrelated buffer offsets.
+    // Keep a contiguous copy for that view without changing any address already stored in a V#.
+    bool resolve_title_input(std::uint64_t va, std::uint64_t size, VkDeviceSize& offset) {
+        auto& aliases = leonida::title_va_aliases();
+        const std::uint64_t bytes = std::max<std::uint64_t>(size, 1);
+        auto resolve_alias = [&] {
+            offset = aliases.shader_va(va, bytes);
+            return offset != va && offset < arena.size && bytes <= arena.size - offset;
+        };
+        if (resolve_alias()) return true;
+        if (aliases.shader_va(va) == va) {
+            std::uint64_t mapped;
+            resolve_title_memory(va, bytes, mapped, true);
+            if (resolve_alias()) return true;
+        }
+
+        std::uint64_t lo = 0, hi = 0;
+        if (!aliases.title_memory(va, lo, hi) || bytes > hi - va || bytes > kTitleWindowMax) return false;
+        const std::uint64_t start = std::max(va & ~(kTitleWindowAlign - 1), lo);
+        const std::uint64_t end = va + bytes;
+        const std::uint64_t padding = (kTitleWindowAlign - end % kTitleWindowAlign) % kTitleWindowAlign;
+        const std::uint64_t padded_end = end + std::min(padding, hi - end);
+        const std::uint64_t span = padded_end - start;
+        std::lock_guard lock(title_window_mutex);
+        for (const auto& window : title_input_windows) {
+            if (va >= window.start && end - window.start <= window.size) {
+                offset = window.offset + va - window.start;
+                return true;
+            }
+        }
+        if (span > title_window_cap - title_window_bytes ||
+            !arena_allocate(span, kTitleWindowAlign, offset, arena_buffer)) return false;
+
+        const auto* pages = reinterpret_cast<const std::uint8_t*>(start);
+        // Existing shader aliases may already watch these pages.
+        ShadowPagesPtr tracker(new ShadowPages(pages, arena.mapped + offset, std::size_t(span), false));
+        tracker->refresh();
+        add_shadow(std::move(tracker));
+        title_input_windows.push_back({start, span, offset});
+        title_window_bytes += span;
+        offset += va - start;
+        return true;
+    }
+
     // The shader-visible CBV/SRV/UAV heaps (arena offset -> end), for the scan of bound tables before a submission.
     std::mutex cbv_heap_mutex;
     std::map<VkDeviceSize, VkDeviceSize> cbv_heaps;
@@ -1200,7 +1274,8 @@ struct DeviceState {
     // The buffer V#s of the table at `table_va` whose base is in the title's own memory get the address of a copy,
     // written in place: the title wrote them itself (or copied them), so no Create*View saw them. Images (T#s) and
     // null slots are skipped; so is a V# already in the arena, so a rewritten one is left alone next time.
-    void scan_title_table(std::uint64_t table_va, std::uint32_t descriptors) {
+    void scan_title_table(std::uint64_t table_va, std::uint32_t descriptors, bool first) {
+        if (first) refresh_descriptor_shadows();
         VkDeviceSize end = 0;
         {
             std::lock_guard lock(cbv_heap_mutex);
@@ -1215,6 +1290,32 @@ struct DeviceState {
         auto& aliases = leonida::title_va_aliases();
         // Slots the title wrote in its own backing of this heap, if it gave the heap one.
         aliases.pull_descriptors(arena.mapped + table_va, std::size_t(end - table_va));
+        static std::atomic<int> stt_calls{0};
+        static std::atomic<int> stt_ui_log{0};
+        const int call_n = stt_calls.fetch_add(1, std::memory_order_relaxed);
+        const bool is_ui_tbl = (call_n >= 1500 && stt_ui_log.load(std::memory_order_relaxed) < 6);
+        const int log_idx = is_ui_tbl ? (100 + stt_ui_log.fetch_add(1, std::memory_order_relaxed)) : 999;
+        if (log_idx >= 100 && log_idx < 106) {
+            std::fprintf(stderr, "[rt] diag: scan_table #%d (call=%d) va=0x%llx descs=%u end=0x%llx\n",
+                         log_idx, call_n, static_cast<unsigned long long>(table_va), descriptors,
+                         static_cast<unsigned long long>(end));
+            for (VkDeviceSize at = table_va, slot = 0; at + 32 <= end && slot < 6; at += kDescriptorSize, ++slot) {
+                const auto* dw = reinterpret_cast<const std::uint32_t*>(arena.mapped + at);
+                std::fprintf(stderr, "  slot[%llu]: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                             static_cast<unsigned long long>(slot),
+                             dw[0], dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
+                const std::uint64_t bva = std::uint64_t(dw[0]) | (std::uint64_t(dw[1] & 0xFFFFu) << 32);
+                if (bva && bva + 64 <= arena.size && !(dw[3] >> 30)) {
+                    const auto* cf = reinterpret_cast<const float*>(arena.mapped + bva);
+                    std::fprintf(stderr, "    cbv@0x%llx[0..7]:  (%.4f, %.4f, %.4f, %.4f | %.4f, %.4f, %.4f, %.4f)\n",
+                                 static_cast<unsigned long long>(bva),
+                                 cf[0], cf[1], cf[2], cf[3], cf[4], cf[5], cf[6], cf[7]);
+                    std::fprintf(stderr, "    cbv@0x%llx[8..15]: (%.6f, %.6f, %.6f, %.6f | %.6f, %.6f, %.6f, %.6f)\n",
+                                 static_cast<unsigned long long>(bva),
+                                 cf[8], cf[9], cf[10], cf[11], cf[12], cf[13], cf[14], cf[15]);
+                }
+            }
+        }
         for (VkDeviceSize at = table_va; at + 16 <= end; at += kDescriptorSize) {
             auto* w = reinterpret_cast<std::uint32_t*>(arena.mapped + at);
             const std::uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
@@ -1234,6 +1335,25 @@ struct DeviceState {
     // the device's VkQueue and waited for. Created on first use.
     std::mutex staging_mutex;
     std::unique_ptr<leonida::VulkanQueue> staging_queue;
+    std::mutex mapped_texture_mutex;
+    std::set<Resource*> mapped_textures;
+    std::mutex mapped_upload_mutex;
+    struct MappedStaging {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* data = nullptr;
+        VkDeviceSize size = 0;
+        std::uint64_t retire = 0;
+    };
+    std::array<MappedStaging, 3> mapped_staging;
+
+    void destroy_mapped_staging(MappedStaging& staging) {
+        auto& vk = context->vk;
+        if (staging.data) vk.vkUnmapMemory(info.device, staging.memory);
+        if (staging.buffer) vk.vkDestroyBuffer(info.device, staging.buffer, nullptr);
+        if (staging.memory) vk.vkFreeMemory(info.device, staging.memory, nullptr);
+        staging = {};
+    }
 
     // The GPU address arena (docs/d3d12_vulkan.md section 3.3): one host-visible, device-addressable VkBuffer that
     // stands in for the console's GPU address space. A console VA is an offset in it, and heap_base (push-constant
@@ -1361,6 +1481,56 @@ struct DeviceState {
     std::mutex library_mutex;
     bool library_tried = false;
     leonida::ShaderLibrary shader_library;
+    struct GraphicsModule {
+        VkShaderModule module = VK_NULL_HANDLE;
+        leonida::conservative_raster::InnerCoverageRequirements inner{};
+        bool writable = false;
+    };
+    std::mutex graphics_module_mutex;
+    std::unordered_map<const leonida::ShaderEntry*, GraphicsModule> graphics_modules;
+    std::uint64_t graphics_module_hits = 0;
+
+    HRESULT graphics_source(const leonida::ShaderEntry& entry, GraphicsModule& out,
+                            std::vector<std::uint32_t>& words) {
+        std::lock_guard lock(graphics_module_mutex);
+        const auto it = graphics_modules.find(&entry);
+        if (it != graphics_modules.end()) {
+            out = it->second;
+            return S_OK;
+        }
+        words = shader_library.spirv(entry);
+        if (words.empty()) return E_FAIL;
+        out.inner = leonida::conservative_raster::inner_coverage_requirements(words);
+        if (!out.inner.valid) return E_INVALIDARG;
+        out.writable = leonida::spirv_declares_writable_storage(words);
+        graphics_modules.emplace(&entry, out);
+        return S_OK;
+    }
+
+    VkShaderModule graphics_module(const leonida::ShaderEntry& entry, std::span<const std::uint32_t> words) {
+        std::lock_guard lock(graphics_module_mutex);
+        auto& shader = graphics_modules.at(&entry);
+        if (shader.module) {
+            if (++graphics_module_hits % 20000 == 0)
+                std::fprintf(stderr, "[rt] d3d12: graphics shader modules: %llu reuses\n",
+                             static_cast<unsigned long long>(graphics_module_hits));
+            return shader.module;
+        }
+        std::vector<std::uint32_t> loaded;
+        if (words.empty()) {
+            loaded = shader_library.spirv(entry);
+            words = loaded;
+        }
+        if (words.empty()) return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo create{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        create.codeSize = words.size_bytes();
+        create.pCode = words.data();
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (context->vk.vkCreateShaderModule(info.device, &create, nullptr, &module) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        shader.module = module;
+        return module;
+    }
 
     const leonida::ShaderLibrary* library() {
         std::lock_guard lock(library_mutex);
@@ -2334,15 +2504,23 @@ public:
 
     Resource(DeviceState& device, const D3D12_RESOURCE_DESC& desc, const D3D12_HEAP_PROPERTIES& heap,
              D3D12_HEAP_FLAGS heap_flags)
-        : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags) {}
+        : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags) {
+        this->seal_expected_vptr();
+    }
 
     // A placed resource lives inside a heap's arena range: the heap owns the range, so only the console VA is kept
     // here and nothing goes back to the arena when this object dies.
     Resource(DeviceState& device, const D3D12_RESOURCE_DESC& desc, const D3D12_HEAP_PROPERTIES& heap,
              D3D12_HEAP_FLAGS heap_flags, VkDeviceSize placed_va)
-        : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {}
+        : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {
+        this->seal_expected_vptr();
+    }
 
     ~Resource() override {
+        if (tracked_cpu_map_) {
+            std::lock_guard lock(device_.mapped_texture_mutex);
+            device_.mapped_textures.erase(this);
+        }
         if (aliased_) leonida::title_va_aliases().remove(va_, title_alias_);
         if (accel_) {
             device_.context->unregister_acceleration_structure(gpu_va_);
@@ -3078,17 +3256,47 @@ public:
     void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* written) override {
         if (!image_) return;
         if (written && written->Begin == written->End) return;
-        std::vector<std::uint8_t> copy;
-        UINT row_pitch = 0, slice_pitch = 0;
-        {
-            std::lock_guard lock(cpu_maps_mutex_);
-            auto it = cpu_maps_.find(subresource);
-            if (it == cpu_maps_.end() || it->second.bytes.empty()) return;
-            copy = it->second.bytes;
-            row_pitch = it->second.row_pitch;
-            slice_pitch = it->second.slice_pitch;
+        const bool video_plane = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                 desc_.Format == DXGI_FORMAT_R8_UNORM;
+        std::unique_lock upload_lock(device_.mapped_upload_mutex, std::defer_lock);
+        if (video_plane) upload_lock.lock();
+        std::lock_guard lock(cpu_maps_mutex_);
+        auto it = cpu_maps_.find(subresource);
+        if (it == cpu_maps_.end() || it->second.bytes.empty()) return;
+        auto& map = it->second;
+        auto copy = map.bytes;
+        if (FAILED(cpu_copy(true, subresource, nullptr, copy.data(), map.row_pitch, map.slice_pitch, true))) return;
+        // The console decoder keeps the mapped addresses for its 8-bit Y, U and V planes.
+        if (video_plane) {
+            map.uploaded = std::move(copy);
+            if (!tracked_cpu_map_) {
+                std::lock_guard registry_lock(device_.mapped_texture_mutex);
+                device_.mapped_textures.insert(this);
+                tracked_cpu_map_ = true;
+            }
         }
-        cpu_copy(true, subresource, nullptr, copy.data(), row_pitch, slice_pitch, true);
+    }
+
+    struct MappedUpload {
+        Resource* texture;
+        UINT subresource;
+        UINT width, height, row_pitch;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    void collect_mapped_uploads(std::vector<MappedUpload>& uploads) {
+        std::lock_guard lock(cpu_maps_mutex_);
+        for (const auto& [subresource, map] : cpu_maps_) {
+            if (map.uploaded.empty() || map.bytes == map.uploaded) continue;
+            Region r{};
+            if (region(subresource, nullptr, r))
+                uploads.push_back({this, subresource, UINT(r.row_bytes), r.rows, map.row_pitch, map.bytes});
+        }
+    }
+
+    void commit_mapped_upload(MappedUpload& upload) {
+        std::lock_guard lock(cpu_maps_mutex_);
+        cpu_maps_.at(upload.subresource).uploaded = std::move(upload.bytes);
     }
 
     // CPU copies into and out of a texture subresource. D3D12 completes them before returning and leaves it to
@@ -3099,7 +3307,12 @@ public:
     }
     HRESULT STDMETHODCALLTYPE ReadFromSubresource(void* data, UINT row_pitch, UINT depth_pitch, UINT subresource,
                                                   const D3D12_BOX* box) override {
-        return cpu_copy(false, subresource, box, data, row_pitch, depth_pitch);
+        static const bool allow_dump = []() {
+            char buf[8] = {};
+            size_t len = 0;
+            return getenv_s(&len, buf, "LEONIDA_DUMP_FRAME") == 0 && len > 1 && buf[0] != '0';
+        }();
+        return cpu_copy(false, subresource, box, data, row_pitch, depth_pitch, allow_dump);
     }
 
 private:
@@ -3342,11 +3555,13 @@ private:
     bool a8_as_alpha_ = false;
     struct CpuMapBuffer {
         std::vector<std::uint8_t> bytes;
+        std::vector<std::uint8_t> uploaded;
         UINT row_pitch = 0;
         UINT slice_pitch = 0;
     };
     std::mutex cpu_maps_mutex_;
     std::unordered_map<UINT, CpuMapBuffer> cpu_maps_;
+    bool tracked_cpu_map_ = false;
     std::vector<std::uint8_t> cpu_va_backing_;
     std::uint64_t image_address_ = 0;  // what a T# names the texture by
     bool rgb96_ = false;
@@ -4234,6 +4449,7 @@ public:
             const leonida::ShaderEntry* entry = nullptr;
             std::vector<std::uint8_t> fssm;
             std::vector<std::uint32_t> words;
+            DeviceState::GraphicsModule cached;
         };
         Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
                                 : Stage{"vs", VK_SHADER_STAGE_VERTEX_BIT, desc.VS},
@@ -4317,10 +4533,8 @@ public:
                 }
                 code_stage = &stage;
             }
-            stage.words = library->spirv(*stage.entry);
-            if (stage.words.empty()) return E_FAIL;
-            const auto inner = leonida::conservative_raster::inner_coverage_requirements(stage.words);
-            if (!inner.valid) return E_INVALIDARG;
+            if (const HRESULT hr = device_.graphics_source(*stage.entry, stage.cached, stage.words); FAILED(hr)) return hr;
+            const auto inner = stage.cached.inner;
             if (inner.fully_covered &&
                 (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
                  device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
@@ -4336,10 +4550,18 @@ public:
         Stage& vs_stage = stages[0];
         Stage& gs_stage = stages[1];
         Stage& ps_stage = stages[2];
+        const bool link_halves = vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
+                                 !ps_stage.entry->f16_halves.empty();
+        if (vs_stage.entry && (rect_list || link_halves) && vs_stage.words.empty())
+            vs_stage.words = library->spirv(*vs_stage.entry);
+        if (ps_stage.entry && (depth24_fragment || link_halves) && ps_stage.words.empty())
+            ps_stage.words = library->spirv(*ps_stage.entry);
+        if ((vs_stage.entry && (rect_list || link_halves) && vs_stage.words.empty()) ||
+            (ps_stage.entry && (depth24_fragment || link_halves) && ps_stage.words.empty())) return E_FAIL;
         if (vs_stage.entry && ps_stage.entry && !ps_stage.entry->f16_halves.empty() && gs_stage.entry) {
             log_once("--f16-interp-fallback halves are linked VS->PS only; this PSO has a geometry shader", 0);
         }
-        if (vs_stage.entry && ps_stage.entry && !gs_stage.entry && !ps_stage.entry->f16_halves.empty()) {
+        if (link_halves) {
             std::string link_error;
             if (!leonida::link_f16_halves(vs_stage.words, *vs_stage.entry, ps_stage.words, *ps_stage.entry,
                                           &link_error)) {
@@ -4355,7 +4577,9 @@ public:
             const bool pixel = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT;
             const VkBool32 allowed = pixel ? device_.info.features.fragmentStoresAndAtomics
                                            : device_.info.features.vertexPipelineStoresAndAtomics;
-            if (allowed || !leonida::spirv_declares_writable_storage(stage.words)) continue;
+            const bool writable = link_halves && !stage.words.empty()
+                ? leonida::spirv_declares_writable_storage(stage.words) : stage.cached.writable;
+            if (allowed || !writable) continue;
             std::fprintf(stderr,
                          "[rt] d3d12: %s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
                          "the device does not have it enabled, so the pipeline is refused\n",
@@ -4365,6 +4589,7 @@ public:
         }
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
+            bool patched_module = link_halves && !stage.words.empty();
             // After the f16 link above, which can also edit the pixel shader's words.
             if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 std::string why;
@@ -4375,14 +4600,20 @@ public:
                     depth24_fragment = false;
                 } else {
                     stage.words = std::move(patched);
+                    patched_module = true;
                 }
             }
             VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             module_info.codeSize = stage.words.size() * 4;
             module_info.pCode = stage.words.data();
             VkShaderModule module = VK_NULL_HANDLE;
-            if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) return E_FAIL;
-            modules_.push_back(module);
+            if (patched_module) {
+                if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) return E_FAIL;
+                modules_.push_back(module);
+            } else {
+                module = device_.graphics_module(*stage.entry, stage.words);
+                if (!module) return E_FAIL;
+            }
             VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             info.stage = stage.bit;
             info.module = module;
@@ -4710,6 +4941,10 @@ public:
         // Kept for variants: a draw that leaves a slot unbound needs this pipeline with that format undefined.
         graphics_.mesh = mesh;
         recipe_.mesh = mesh;
+        recipe_.diag_vs = stages[0].entry ? stages[0].entry->name : "";
+        recipe_.diag_ps = stages[2].entry ? stages[2].entry->name : "";
+        recipe_.diag_topo_type = topology_type;
+        recipe_.diag_rect_list = rect_list;
         recipe_.stages = std::move(stage_infos);
         recipe_.attributes = std::move(attributes);
         recipe_.bindings = std::move(bindings);
@@ -4868,6 +5103,10 @@ private:
     // What a graphics pipeline is made from, so variants can be built at draw time.
     struct Recipe {
         bool mesh = false;  // no vertex input or input assembly state, and no dynamic topology or strides
+        std::string diag_vs;
+        std::string diag_ps;
+        std::uint32_t diag_topo_type = 0;
+        bool diag_rect_list = false;
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         // One per entry of create_graphics's stage table (VS, GS, PS), static_assert there; what `stages` chain.
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_sizes[3]{};
@@ -4978,6 +5217,24 @@ private:
             log_once("a pipeline variant for unbound attachment slots could not be built; slots", int(unbound));
             return VK_NULL_HANDLE;
         }
+        std::fprintf(stderr,
+                     "[rt] diag: gfx PSO built id=0x%llx unbound=0x%x topo_type=%u rect_list=%d cull=%u front=%u "
+                     "dt=%u dw=%u dcmp=%u st=%u b0=%u wm0=0x%x attrs=%zu binds=%zu stages=%zu vs=%s ps=%s\n",
+                     static_cast<unsigned long long>(id()), unbound, recipe_.diag_topo_type,
+                     recipe_.diag_rect_list ? 1 : 0, static_cast<unsigned>(recipe_.raster.cullMode),
+                     static_cast<unsigned>(recipe_.raster.frontFace),
+                     static_cast<unsigned>(recipe_.depth.depthTestEnable),
+                     static_cast<unsigned>(recipe_.depth.depthWriteEnable),
+                     static_cast<unsigned>(recipe_.depth.depthCompareOp),
+                     static_cast<unsigned>(recipe_.depth.stencilTestEnable),
+                     recipe_.blends.empty() ? 0u : static_cast<unsigned>(recipe_.blends[0].blendEnable),
+                     recipe_.blends.empty() ? 0u : static_cast<unsigned>(recipe_.blends[0].colorWriteMask),
+                     recipe_.attributes.size(), recipe_.bindings.size(),
+                     recipe_.stages.size(), recipe_.diag_vs.c_str(), recipe_.diag_ps.c_str());
+        for (const auto& a : recipe_.attributes)
+            std::fprintf(stderr, "  attr loc=%u bind=%u vkfmt=%d off=%u\n", a.location, a.binding, int(a.format), a.offset);
+        for (const auto& b : recipe_.bindings)
+            std::fprintf(stderr, "  bind=%u stride=%u rate=%u\n", b.binding, b.stride, unsigned(b.inputRate));
         variants_.emplace(unbound, pipeline);
         return pipeline;
     }
@@ -5915,19 +6172,34 @@ public:
                                                                   info.conditional_rendering, info.ray_tracing,
                                                                   info.xdxr_acceleration_structures &&
                                                                       info.buffer_device_address);
-        state_.context->set_before_execute([this] { state_.refresh_shadows(); });
+        state_.context->set_before_execute([this](std::span<const leonida::CommandList* const> lists,
+                                                  leonida::VulkanContext::SubmitPrefix& prefix) {
+            state_.refresh_shadows();
+            return prepare_mapped_uploads(lists, prefix);
+        });
+        static DeviceState* s_mirror_state = nullptr;
+        s_mirror_state = &state_;
+        rt::d3d12_xs::set_descriptor_heap_mirror_hook([](const void* custom_src, void* real_dst, std::size_t size) {
+            if (!s_mirror_state || !custom_src || !real_dst || !size) return;
+            ShadowPagesPtr tracker = make_shadow_pages(static_cast<const std::uint8_t*>(custom_src),
+                                                       static_cast<std::uint8_t*>(real_dst), size);
+            tracker->refresh();
+            s_mirror_state->add_descriptor_shadow(std::move(tracker));
+        });
         state_.context->set_title_buffer_fallback(
-            [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
+            [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset, bool input) {
                 if (!state_.arena.buffer || !state_.arena.size) return false;
-                auto& aliases = leonida::title_va_aliases();
-                std::uint64_t mapped_va = aliases.shader_va(va);
-                if (mapped_va == va) {
-                    state_.resolve_title_memory(va, size ? size : 4096u, mapped_va, true);
+                if (input) {
+                    if (!state_.resolve_title_input(va, size, offset)) return false;
+                } else {
+                    auto& aliases = leonida::title_va_aliases();
+                    std::uint64_t mapped_va = aliases.shader_va(va);
+                    if (mapped_va == va) state_.resolve_title_memory(va, size ? size : 4096u, mapped_va, true);
+                    if (mapped_va == va || mapped_va >= state_.arena.size) return false;
+                    offset = mapped_va;
+                    size = std::min<std::uint64_t>(size, state_.arena.size - mapped_va);
                 }
-                if (mapped_va == va || mapped_va >= state_.arena.size) return false;
                 buffer = state_.arena.buffer;
-                offset = mapped_va;
-                size = std::min<std::uint64_t>(size, state_.arena.size - mapped_va);
                 return true;
             });
         {
@@ -5941,8 +6213,8 @@ public:
             [](void* device, std::uint64_t va, std::uint64_t bytes, std::uint64_t& out) {
                 return static_cast<DeviceState*>(device)->resolve_title_memory(va, bytes, out);
             },
-            [](void* device, std::uint64_t table, std::uint32_t descriptors) {
-                static_cast<DeviceState*>(device)->scan_title_table(table, descriptors);
+            [](void* device, std::uint64_t table, std::uint32_t descriptors, bool first) {
+                static_cast<DeviceState*>(device)->scan_title_table(table, descriptors, first);
             });
         if (info.physical && state_.format_properties) {
             state_.context->set_color_attachment_format(
@@ -6257,9 +6529,16 @@ public:
                                  "device's %s\n",
                          static_cast<unsigned long long>(size.bytes >> 20),
                          static_cast<unsigned long long>(size.requested >> 20), leonida::arena_cap_name(size.capped));
+        char system_memory[4] = {};
+        size_t system_memory_length = 0;
+        const bool prefer_system_memory =
+            getenv_s(&system_memory_length, system_memory, "LEONIDA_ARENA_SYSTEM_MEMORY") == 0 &&
+            system_memory_length > 1 && system_memory[0] == '1';
+        const VkMemoryPropertyFlags preferred = prefer_system_memory ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                                                                     : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         arena.memory = state_.allocate(requirements,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, true, &arena.memory_type);
+                                       preferred, nullptr, true, &arena.memory_type);
         void* mapped = nullptr;
         if (!arena.memory || vk.vkBindBufferMemory(state_.info.device, arena.buffer, arena.memory, 0) != VK_SUCCESS ||
             vk.vkMapMemory(state_.info.device, arena.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
@@ -6272,6 +6551,12 @@ public:
             return false;
         }
         arena.mapped = static_cast<std::uint8_t*>(mapped);
+        if (prefer_system_memory) {
+            const auto flags = state_.memory.memoryTypes[arena.memory_type].propertyFlags;
+            std::fprintf(stderr, "[rt] d3d12: arena memory: device_local=%d host_cached=%d\n",
+                         int((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0),
+                         int((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0));
+        }
         std::memset(arena.mapped, 0, kZeroPage);  // the zero page unbound vertex and index buffers read
         auto* indices = reinterpret_cast<std::uint32_t*>(arena.mapped + kZeroPage);
         for (std::uint32_t i = 0; i < kQuadIndexCount; i += kQuadIndicesPerQuad) {
@@ -6308,6 +6593,9 @@ public:
                 state_.context->vk.vkDeviceWaitIdle(state_.info.device);
             }
             state_.context->drain_deleted_resources(UINT64_MAX);
+            for (const auto& [entry, cached] : state_.graphics_modules)
+                if (cached.module) state_.context->vk.vkDestroyShaderModule(state_.info.device, cached.module, nullptr);
+            for (auto& staging : state_.mapped_staging) state_.destroy_mapped_staging(staging);
             state_.context->set_bindless_release(nullptr, nullptr);
             state_.context->set_bindless_current(nullptr);  // the retired generations go with state_.bindless below
         }
@@ -6345,6 +6633,102 @@ public:
     const DeviceState& state() const { return state_; }
     IUnknown* holder() { return identity(); }
     bool bind_sampler(const leonida::gfx10::SamplerWords& words) { return state_.bind_sampler(words); }
+    bool prepare_mapped_uploads(std::span<const leonida::CommandList* const> lists,
+                                leonida::VulkanContext::SubmitPrefix& prefix) {
+        {
+            std::lock_guard lock(state_.mapped_texture_mutex);
+            if (state_.mapped_textures.empty()) return true;
+        }
+        const bool draws = std::any_of(lists.begin(), lists.end(), [](const auto* list) {
+            return std::any_of(list->commands().begin(), list->commands().end(), [](const auto& command) {
+                return std::holds_alternative<leonida::Draw>(command);
+            });
+        });
+        if (!draws) return true;
+        struct UploadBatch {
+            std::unique_lock<std::mutex> lock;
+            std::vector<std::unique_ptr<Resource, void (*)(Resource*)>> textures;
+            std::vector<Resource::MappedUpload> uploads;
+        };
+        auto batch = std::make_shared<UploadBatch>();
+        batch->lock = std::unique_lock(state_.mapped_upload_mutex);
+        {
+            std::lock_guard lock(state_.mapped_texture_mutex);
+            batch->textures.reserve(state_.mapped_textures.size());
+            for (auto* texture : state_.mapped_textures)
+                if (texture->try_add_ref())
+                    batch->textures.emplace_back(texture, [](Resource* r) { r->Release(); });
+        }
+        for (const auto& texture : batch->textures) texture->collect_mapped_uploads(batch->uploads);
+        if (batch->uploads.empty()) return true;
+
+        constexpr auto alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        VkDeviceSize bytes = 0;
+        for (const auto& upload : batch->uploads)
+            bytes += (upload.bytes.size() + alignment - 1) & ~(VkDeviceSize(alignment) - 1);
+        auto& vk = state_.context->vk;
+        const VkDevice device = state_.info.device;
+        const auto completed = state_.context->completed_retire_ticket();
+        DeviceState::MappedStaging* pooled = nullptr;
+        for (auto& slot : state_.mapped_staging) {
+            if (slot.retire > completed) continue;
+            if (!pooled || slot.size >= bytes) pooled = &slot;
+            if (slot.size >= bytes) break;
+        }
+        DeviceState::MappedStaging overflow;
+        auto& staging = pooled ? *pooled : overflow;
+        if (staging.size < bytes) {
+            state_.destroy_mapped_staging(staging);
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = bytes;
+            info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            state_.share(info);
+            if (vk.vkCreateBuffer(device, &info, nullptr, &staging.buffer) != VK_SUCCESS) return false;
+            VkMemoryRequirements requirements{};
+            vk.vkGetBufferMemoryRequirements(device, staging.buffer, &requirements);
+            staging.memory = state_.allocate(requirements,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!staging.memory || vk.vkBindBufferMemory(device, staging.buffer, staging.memory, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &staging.data) != VK_SUCCESS) {
+                state_.destroy_mapped_staging(staging);
+                return false;
+            }
+            staging.size = bytes;
+        }
+        const auto id = reinterpret_cast<leonida::ResourceId>(batch.get());
+        prefix.finish = [this, batch, id, pooled, overflow](bool submitted) mutable {
+            state_.context->remove_resource(id);
+            if (submitted) {
+                if (pooled) {
+                    pooled->retire = state_.context->submitted_retire_ticket();
+                } else {
+                    using Kind = leonida::DeferredDeletionQueue::Kind;
+                    state_.context->defer_destroy(Kind::buffer, overflow.buffer);
+                    state_.context->defer_destroy(Kind::device_memory, overflow.memory);
+                }
+                for (auto& upload : batch->uploads) upload.texture->commit_mapped_upload(upload);
+                leonida_diag_note_video_upload();
+                log_once("submitted modified mapped video planes with the draws; planes", int(batch->uploads.size()));
+            } else if (!pooled) {
+                state_.destroy_mapped_staging(overflow);
+            }
+        };
+        VkDeviceSize offset = 0;
+        for (const auto& upload : batch->uploads) {
+            std::memcpy(static_cast<std::uint8_t*>(staging.data) + offset, upload.bytes.data(), upload.bytes.size());
+            const leonida::CopyLocation dst{upload.texture->id(), false, upload.subresource, 0, 0, 0, 0, 0};
+            const leonida::CopyLocation src{id, true, 0, offset, upload.width, upload.height, 1, upload.row_pitch};
+            if (!prefix.list.copy_texture({dst, 0, 0, 0, src, false, {}})) return false;
+            offset += (upload.bytes.size() + alignment - 1) & ~(VkDeviceSize(alignment) - 1);
+        }
+        leonida::ResourceBinding binding{};
+        binding.buffer = staging.buffer;
+        binding.size = bytes;
+        state_.context->add_resource(id, binding);
+        return true;
+    }
+
     void own(const OwnedRuntime& owned) { owned_ = owned; }
     void set_outer(IUnknown* outer) { outer_ = outer; }
 
@@ -7127,7 +7511,12 @@ public:
                 const bool listed = requested == rd.Format ||
                                     (r && r->has_view_format_list() &&
                                      r->allows_view_format(vulkan_format(requested, false).format));
-                if (typeless_color || cast_listed ||
+                const bool same_srgb_pair =
+                    (rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM && requested == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+                    (rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && requested == DXGI_FORMAT_R8G8B8A8_UNORM) ||
+                    (rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM && requested == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
+                    (rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB && requested == DXGI_FORMAT_B8G8R8A8_UNORM);
+                if (typeless_color || cast_listed || same_srgb_pair ||
                     (requested != rd.Format && listed && rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM)) {
                     const bool msaa = rd.SampleDesc.Count > 1;
                     const bool plain_1d = !msaa && desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1D;
@@ -7176,6 +7565,12 @@ public:
             stub("ID3D12Device::CreateRenderTargetView(resource from another device)");
         }
         std::memcpy(reinterpret_cast<void*>(destination.ptr), &view, sizeof(view));
+        if (resource && view.resource) {
+            const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width == 3840 && rd.Height == 2160) {
+                leonida_diag_note_4k_rt(view.resource, resource);
+            }
+        }
     }
 
     void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
@@ -7211,6 +7606,12 @@ public:
             stub("ID3D12Device::CreateDepthStencilView(resource from another device)");
         }
         std::memcpy(reinterpret_cast<void*>(destination.ptr), &view, sizeof(view));
+        if (resource && view.resource) {
+            const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width == 3840 && rd.Height == 2160) {
+                leonida_diag_note_4k_rt(view.resource, resource);
+            }
+        }
     }
 
     // A descriptor is its slot's bytes (a TargetView in RTV and DSV heaps, otherwise what the shader loads), so a
@@ -7255,10 +7656,21 @@ public:
         if (!desc || !desc->BufferLocation || !desc->SizeInBytes) return;
         leonida::gfx10::Buffer buffer{};
         buffer.address = desc->BufferLocation;
-        buffer.stride = 0;
-        buffer.num_records = desc->SizeInBytes;
+        static const bool cbv_stride16 = []() {
+            char buf[8] = {};
+            size_t len = 0;
+            return getenv_s(&len, buf, "LEONIDA_CBV_STRIDE16") == 0 && len > 1 && buf[0] != '0';
+        }();
+        if (cbv_stride16 && (desc->SizeInBytes % 16u) == 0u) {
+            buffer.stride = 16;
+            buffer.num_records = desc->SizeInBytes / 16u;
+            buffer.oob_select = leonida::gfx10::OobSelect::structured_with_offset;
+        } else {
+            buffer.stride = 0;
+            buffer.num_records = desc->SizeInBytes;
+            buffer.oob_select = leonida::gfx10::OobSelect::raw;
+        }
         buffer.format = leonida::gfx10::format_from_vulkan(VK_FORMAT_R32_UINT);
-        buffer.oob_select = leonida::gfx10::OobSelect::raw;
         buffer.address = vsharp_address(buffer.address, desc->SizeInBytes);
         const leonida::gfx10::BufferWords words = leonida::gfx10::encode(buffer);
         std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
@@ -8032,6 +8444,26 @@ public:
     HRESULT create_at_host_address(void* address, const D3D12_RESOURCE_DESC& desc, std::uint32_t layout, REFIID riid,
                                    void** out) {
         constexpr auto method = "Xbox CreatePlacedResourceX (device slot 133)";
+        rt::d3d12_xs::Slot133DiagContext diag = rt::d3d12_xs::g_slot133_diag;
+        if (!diag.active) {
+            diag.arg_mode = 1;
+            diag.xbox_flags = static_cast<std::uint32_t>(desc.Flags);
+            diag.state = layout;
+        }
+        diag.active = true;
+        diag.stage = "create_at_host_address";
+        diag.va = reinterpret_cast<std::uint64_t>(address);
+        diag.dimension = static_cast<std::uint32_t>(desc.Dimension);
+        diag.width = static_cast<std::uint64_t>(desc.Width);
+        diag.height = static_cast<std::uint32_t>(desc.Height);
+        diag.format = static_cast<std::uint32_t>(desc.Format);
+        diag.layout = layout;
+        diag.pc_flags = static_cast<std::uint32_t>(desc.Flags);
+        diag.riid = &riid;
+        diag.out = out;
+        diag.resource = nullptr;
+        const rt::d3d12_xs::Slot133DiagScope diag_scope(diag);
+
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             D3D12_RESOURCE_DESC pc_desc = desc;
             pc_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -8039,6 +8471,7 @@ public:
                 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
                 desc.SampleDesc.Count == 1 && desc.Flags == D3D12_RESOURCE_FLAG_NONE &&
                 layout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE) {
+                rt::d3d12_xs::g_slot133_diag.stage = "linear_tex";
                 return d3d12_trace::result("Xbox CreatePlacedResourceX (linear texture)",
                                            create_linear_texture_at_host_address(address, pc_desc, riid, out));
             }
@@ -8050,6 +8483,7 @@ public:
             // @dracbat); a state the description refuses (or UNDEFINED) gives COMMON, so the title still gets it.
             const D3D12_HEAP_PROPERTIES fallback{D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_STATES initial = state_for_barrier_layout(layout);
+            rt::d3d12_xs::g_slot133_diag.stage = "committed_tex";
             HRESULT hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &pc_desc, initial, 0, nullptr, riid, out);
             if (FAILED(hr) && initial != D3D12_RESOURCE_STATE_COMMON)
                 hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &pc_desc, D3D12_RESOURCE_STATE_COMMON, 0, nullptr,
@@ -8062,8 +8496,11 @@ public:
         heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
         auto* resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
         resource->attach_device(identity());
+        rt::d3d12_xs::g_slot133_diag.resource = resource;
+        rt::d3d12_xs::g_slot133_diag.stage = "host_buf";
         const HRESULT hr = resource->create_host_buffer(address);
         if (hr == E_INVALIDARG) {
+            rt::d3d12_xs::g_slot133_diag.resource = nullptr;
             resource->Release();
             return d3d12_trace::result(method, hr);
         }
@@ -8073,19 +8510,45 @@ public:
             // VK_EXT_external_memory_host has no import at all; write-combined and uncommitted pages are not tried,
             // and some drivers stop importing after a budget (create_shadow_buffer). The title then gets a shadow
             // buffer at its VA, brought up to date from its pages before every submission.
+            rt::d3d12_xs::g_slot133_diag.resource = nullptr;
             resource->Release();
             resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
             resource->attach_device(identity());
+            rt::d3d12_xs::g_slot133_diag.resource = resource;
+            rt::d3d12_xs::g_slot133_diag.stage = "shadow_buf";
             const HRESULT shadow = resource->create_shadow_buffer(address);
             if (SUCCEEDED(shadow)) {
                 log_once("a title-placed buffer (device slot 133) could not import its pages, so it is a shadow "
                          "copied from them before every submission; HRESULT",
                          int(hr));
-                return d3d12_trace::result(method, hand_out(resource, riid, out));
+                rt::d3d12_xs::g_slot133_diag.stage = "hand_out_shadow";
+                resource->verify_live_state("create_at_host_address(before hand_out shadow)", &riid, out,
+                                            resource->attached_device());
+                const HRESULT hand_hr = hand_out(resource, riid, out);
+                if (FAILED(hand_hr)) {
+                    std::fprintf(stderr,
+                                 "[rt] diag: slot 133 hand_out failed (shadow) hr=0x%08lx va=%p dim=%d width=%llu "
+                                 "layout=0x%x flags=0x%x/0x%x res=%p out=%p\n",
+                                 static_cast<unsigned long>(hand_hr), address, static_cast<int>(desc.Dimension),
+                                 static_cast<unsigned long long>(desc.Width), layout,
+                                 static_cast<unsigned>(rt::d3d12_xs::g_slot133_diag.xbox_flags),
+                                 static_cast<unsigned>(desc.Flags), static_cast<void*>(resource),
+                                 static_cast<void*>(out));
+                }
+                return d3d12_trace::result(method, hand_hr);
             }
             // No memory for the shadow either: the boot goes on with an ordinary DEFAULT buffer of the same
             // description, as #6915's stand-in did. The title gets a resource, but neither its VA nor its writes at
             // `address` reach it.
+            std::fprintf(stderr,
+                         "[rt] diag: slot 133 create_shadow_buffer failed shadow=0x%08lx host_hr=0x%08lx va=%p "
+                         "dim=%d width=%llu layout=0x%x flags=0x%x/0x%x res=%p\n",
+                         static_cast<unsigned long>(shadow), static_cast<unsigned long>(hr), address,
+                         static_cast<int>(desc.Dimension), static_cast<unsigned long long>(desc.Width), layout,
+                         static_cast<unsigned>(rt::d3d12_xs::g_slot133_diag.xbox_flags),
+                         static_cast<unsigned>(desc.Flags), static_cast<void*>(resource));
+            rt::d3d12_xs::g_slot133_diag.resource = nullptr;
+            rt::d3d12_xs::g_slot133_diag.stage = "committed_buf_fallback";
             resource->Release();
             log_once("a title-placed buffer (device slot 133) could neither import its pages nor get a shadow, so it "
                      "is an ordinary buffer the title's writes do not reach; HRESULT",
@@ -8094,7 +8557,21 @@ public:
             return d3d12_trace::result(method, create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &desc,
                                                                 D3D12_RESOURCE_STATE_COMMON, 0, nullptr, riid, out));
         }
-        return d3d12_trace::result(method, hand_out(resource, riid, out));
+        rt::d3d12_xs::g_slot133_diag.stage = "hand_out_host";
+        resource->verify_live_state("create_at_host_address(before hand_out host)", &riid, out,
+                                    resource->attached_device());
+        const HRESULT hand_hr = hand_out(resource, riid, out);
+        if (FAILED(hand_hr)) {
+            std::fprintf(stderr,
+                         "[rt] diag: slot 133 hand_out failed (host) hr=0x%08lx va=%p dim=%d width=%llu "
+                         "layout=0x%x flags=0x%x/0x%x res=%p out=%p\n",
+                         static_cast<unsigned long>(hand_hr), address, static_cast<int>(desc.Dimension),
+                         static_cast<unsigned long long>(desc.Width), layout,
+                         static_cast<unsigned>(rt::d3d12_xs::g_slot133_diag.xbox_flags),
+                         static_cast<unsigned>(desc.Flags), static_cast<void*>(resource),
+                         static_cast<void*>(out));
+        }
+        return d3d12_trace::result(method, hand_hr);
     }
 
     HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(HANDLE file_mapping, REFIID, void** out) override {
@@ -9390,6 +9867,7 @@ private:
         }
         auto* resource = new Resource(state_, *desc, *heap, heap_flags);
         resource->attach_device(identity());
+        if (rt::d3d12_xs::g_slot133_diag.active) rt::d3d12_xs::g_slot133_diag.resource = resource;
         HRESULT hr = E_NOTIMPL;
         if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             hr = desc->SampleDesc.Count == 1 && desc->SampleDesc.Quality == 0
@@ -9431,10 +9909,14 @@ private:
             }
         }
         if (FAILED(hr)) {
+            if (rt::d3d12_xs::g_slot133_diag.active && rt::d3d12_xs::g_slot133_diag.resource == resource)
+                rt::d3d12_xs::g_slot133_diag.resource = nullptr;
             resource->Release();
             return hr;
         }
         if (!out) {  // a capability check: D3D12 allows a null output
+            if (rt::d3d12_xs::g_slot133_diag.active && rt::d3d12_xs::g_slot133_diag.resource == resource)
+                rt::d3d12_xs::g_slot133_diag.resource = nullptr;
             resource->Release();
             return S_FALSE;
         }

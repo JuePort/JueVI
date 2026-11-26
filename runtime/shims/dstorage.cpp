@@ -5,22 +5,26 @@
 // for those names, the console ABI and what each method does here. In short:
 //   - OpenFile resolves kernel32.dll!CreateFileW through the shim registry, so a GAME: path goes through the
 //     runtime's console path mapping and write overlay (file_system.cpp) exactly as the title's own CreateFileW.
-//   - Each queue has one worker thread that runs its submitted entries in order: a request reads a file range or
-//     copies a memory range into the destination, a status entry, fence signal or event runs when every entry before
-//     it has. Completion is therefore in queue order, as the API guarantees.
+//   - File reads can run ahead into staging on a shared pool. Each queue's worker writes the destinations and
+//     reports results in order. A status entry, fence signal or event runs after all preceding requests complete.
 //   - A zlib request (ZlibDecompress alone) reads its source into a staging buffer, inflates it on the worker with
 //     the runtime's RFC 1950 inflater (leonida::zlib_inflate, src/shader_library.h) and copies the result to the
 //     destination only when it is exactly DestinationSize bytes; a stream that fails leaves the destination as it was.
-//   - BCPack, swizzle and physical-page requests fail with E_NOTIMPL for now (later PRs: they become stages between
-//     the read and the destination write, BCPack after the inflate).
+//   - A DestinationIsPhysicalPages request resolves its 64 KiB DestinationPageArray entries through xmem.cpp
+//     (xmem.h) starting at DestinationPageOffset, writing direct, memory-sourced, and zlib-inflated payloads.
+//   - BCPack, swizzle and SourceIsPhysicalPages requests fail with E_NOTIMPL for now (later PRs: they become
+//     stages between the read and the destination write, BCPack after the inflate).
 // Nothing here goes online or touches the GPU.
 #include <windows.h>
 #include <d3d12.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -35,8 +39,11 @@
 #include "../src/shader_library.h"  // leonida::zlib_inflate
 #include "dstorage_xs_abi.h"
 #include "shims.h"
+#include "startup_trace.h"
+#include "xmem.h"
 
 using namespace dsx;
+static_assert(sizeof(ULONG_PTR) == sizeof(uint64_t));
 
 namespace {
 
@@ -54,6 +61,14 @@ void log_once(const std::string& key, const std::string& line) {
     std::lock_guard lock(log_mutex());
     if (!seen->insert(key).second) return;
     std::fprintf(stderr, "[rt] dstorage: %s\n", line.c_str());
+}
+
+bool trace_requests() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("LEONIDA_DSTORAGE_TRACE");
+        return setting && setting[0] == '1';
+    }();
+    return enabled;
 }
 
 std::string guid_text(const GUID& g) {
@@ -291,6 +306,10 @@ private:
 
 // ---- Files --------------------------------------------------------------------------------------------------------
 
+constexpr size_t kMaxParallelReads = 12;
+constexpr size_t kParallelReadBytes = 2 * (1u << 20);
+constexpr size_t kParallelBatchBytes = 4 * (1u << 20);
+
 class File final : public IDStorageFileX {
 public:
     File(HANDLE handle, std::wstring path) : handle_(handle), path_(std::move(path)) {
@@ -337,6 +356,10 @@ public:
         std::unique_lock lock(mutex_);
         closed_ = true;
         idle_.wait(lock, [&] { return pending_ == 0; });
+        for (HANDLE& reader : readers_) {
+            if (reader && reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
+            reader = nullptr;
+        }
         if (handle_ != INVALID_HANDLE_VALUE) {
             CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
@@ -368,6 +391,14 @@ public:
     }
     // Valid while the caller holds a pending count: Close does not close the handle before it drops to zero.
     HANDLE handle() const { return handle_; }
+    HANDLE reader_handle(size_t lane) {
+        if (lane == 0) return handle_;
+        std::lock_guard lock(mutex_);
+        // A synchronous host handle can serialize reads even when the caller supplies explicit offsets.
+        HANDLE& reader = readers_[lane - 1];
+        if (!reader) reader = ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ, 0);
+        return reader == INVALID_HANDLE_VALUE ? handle_ : reader;
+    }
     const std::wstring& path() const { return path_; }
     std::atomic<ULONG>& refs() { return refs_; }
 
@@ -376,6 +407,7 @@ private:
     std::mutex mutex_;
     std::condition_variable idle_;
     HANDLE handle_;
+    std::array<HANDLE, kMaxParallelReads - 1> readers_{};
     const std::wstring path_;
     uint32_t pending_ = 0;
     bool closed_ = false;
@@ -418,12 +450,17 @@ HRESULT read_error(DWORD error) {
     }
 }
 
-// Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
-HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+HRESULT check_file_range(HANDLE handle, uint64_t offset, uint32_t size) {
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
     const uint64_t file_size = static_cast<uint64_t>(length.QuadPart);
     if (offset > file_size || size > file_size - offset) return E_DSTORAGE_END_OF_FILE;
+    return S_OK;
+}
+
+// Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
+HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+    if (const HRESULT hr = check_file_range(handle, offset, size); FAILED(hr)) return hr;
     auto* out = static_cast<uint8_t*>(destination);
     uint32_t done = 0;
     while (done < size) {
@@ -437,6 +474,83 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
         done += got;
     }
     return S_OK;
+}
+
+HRESULT read_page_array(const DSTORAGE_REQUEST& r, std::vector<uint64_t>& page_ids) {
+    if (!r.DestinationPageArray) return E_INVALIDARG;
+    if (r.DestinationSize == 0) {
+        page_ids.clear();
+        return S_OK;
+    }
+    const uint64_t total_end = static_cast<uint64_t>(r.DestinationPageOffset) + r.DestinationSize;
+    const size_t count = static_cast<size_t>((total_end - 1) / rt::xmem::kPhysicalPageSize + 1);
+    try {
+        page_ids.resize(count);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    if (!guarded_move(page_ids.data(), r.DestinationPageArray, count * sizeof(uint64_t)))
+        return E_DSTORAGE_ACCESS_VIOLATION;
+    return S_OK;
+}
+
+HRESULT write_destination(const DSTORAGE_REQUEST& r, const void* source, size_t size, bool source_is_title_memory) {
+    if (!(r.Options.AsUINT64 & options::kDestinationPages))
+        return guarded_move(r.Destination, source, size) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+    if (size == 0) return S_OK;
+    const uint8_t* src_bytes = static_cast<const uint8_t*>(source);
+    std::vector<uint8_t> staged;
+    if (source_is_title_memory) {
+        try {
+            staged.resize(size);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        if (!guarded_move(staged.data(), source, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        src_bytes = staged.data();
+    }
+    std::vector<uint64_t> page_ids;
+    if (const HRESULT hr = read_page_array(r, page_ids); FAILED(hr)) return hr;
+    struct CopyCtx {
+        const uint8_t* src;
+    } copy_ctx{src_bytes};
+    const auto copy_chunk = [](void* raw, void* dst, size_t bytes, size_t done) -> HRESULT {
+        auto* ctx = static_cast<CopyCtx*>(raw);
+        std::memcpy(dst, ctx->src + done, bytes);
+        return S_OK;
+    };
+    return rt::xmem::access_physical_pages(page_ids.data(), page_ids.size(), r.DestinationPageOffset, size, copy_chunk,
+                                           &copy_ctx);
+}
+
+// The pool lives for the process, like the shims that can still have work at exit.
+struct ReadPool {
+    PTP_POOL pool = CreateThreadpool(nullptr);
+    TP_CALLBACK_ENVIRON environment{};
+
+    ReadPool() {
+        if (!pool) return;
+        SetThreadpoolThreadMaximum(pool, static_cast<DWORD>(kMaxParallelReads));
+        InitializeThreadpoolEnvironment(&environment);
+        SetThreadpoolCallbackPool(&environment, pool);
+    }
+};
+
+ReadPool& read_pool() {
+    static ReadPool pool;
+    return pool;
+}
+
+size_t parallel_read_width() {
+    static const size_t width = [] {
+        const char* setting = std::getenv("LEONIDA_DSTORAGE_READERS");
+        char* end = nullptr;
+        const unsigned long count = setting ? std::strtoul(setting, &end, 10) : 0;
+        if (count == 1 && *end == '\0') return size_t{1};
+        if (!read_pool().pool) return size_t{1};
+        return end && *end == '\0' && count >= 2 && count <= kMaxParallelReads ? size_t(count) : kMaxParallelReads;
+    }();
+    return width;
 }
 
 // ---- Queues -------------------------------------------------------------------------------------------------------
@@ -455,11 +569,17 @@ struct Entry {
     ID3D12Fence* fence = nullptr;  // a reference
     uint64_t value = 0;
     HANDLE event = nullptr;  // a duplicate the entry owns
+    uint64_t trace_seq = 0;
 };
 
 class Queue final : public IDStorageQueueX2 {
 public:
     explicit Queue(const DSTORAGE_QUEUE_DESC1& desc) : desc_(desc) {
+        if (trace_requests()) {
+            std::fprintf(stderr, "[rt] dstorage trace: queue q=%p source=%d priority=%d capacity=%u auto_submit=%d\n",
+                         static_cast<void*>(this), int(desc_.SourceType), int(desc_.Priority), unsigned(desc_.Capacity),
+                         int(auto_submit()));
+        }
         error_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         clear_record_locked();
         std::lock_guard lock(stats().mutex);
@@ -577,11 +697,12 @@ public:
     void STDMETHODCALLTYPE Submit() override {
         static std::atomic<uint64_t> sub_n{0};
         const uint64_t n = sub_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::lock_guard lock(mutex_);
         if (n <= 5 || (n >= 270 && n <= 320) || (n % 250) == 0) {
+            std::lock_guard stats_lock(stats().mutex);
             std::fprintf(stderr, "[rt] diag: dstorage Submit #%llu errors=%u pending=%zu\n",
                          static_cast<unsigned long long>(n), stats().s.ErrorCount, entries_.size());
         }
-        std::lock_guard lock(mutex_);
         submit_locked();
     }
 
@@ -589,8 +710,12 @@ public:
     // without being read (the overview: the title may no longer use its result).
     void STDMETHODCALLTYPE CancelRequestsWithTag(UINT64 mask, UINT64 value) override {
         std::lock_guard lock(mutex_);
-        for (Entry& e : entries_)
+        const auto cancel = [mask, value](Entry& e) {
             if (e.type == Entry::Type::Request && (e.request.CancellationTag & mask) == value) e.cancelled = true;
+        };
+        for (Entry& e : entries_) cancel(e);
+        for (auto& read : reads_)
+            if (read.can_cancel) cancel(read.entry);
     }
 
     // Submits what is enqueued, waits until the worker has run all of it and stops the worker. Later enqueues are
@@ -660,10 +785,24 @@ public:
     }
 
 private:
+    using ProfileClock = std::chrono::steady_clock;
+    struct ParallelRead {
+        Queue* queue = nullptr;
+        Entry entry;
+        size_t lane = 0;
+        std::vector<uint8_t> bytes;
+        HRESULT result = S_OK;
+        ProfileClock::duration io_time{};
+        ULONGLONG started = 0;
+        ULONGLONG read_end = 0;
+        bool can_cancel = false;
+        bool ready = false;
+    };
+
     size_t usable() const { return desc_.Capacity - 1u; }
     size_t half() const { return desc_.Capacity / 2u; }
     bool auto_submit() const { return !desc_.Options.AutoSubmitDisabled; }
-    size_t used_locked() const { return entries_.size() + (in_flight_ ? 1 : 0); }
+    size_t used_locked() const { return entries_.size() + in_flight_; }
 
     void enqueue(Entry&& e) {
         {
@@ -686,10 +825,32 @@ private:
     }
 
     void submit_locked() {
+        const bool trace_batch = trace_requests() && entries_.size() > submitted_;
+        if (trace_batch) {
+            std::fprintf(stderr, "[rt] dstorage trace: submit q=%p first=%llu count=%zu pending=%zu t_ms=%llu\n",
+                         static_cast<void*>(this), static_cast<unsigned long long>(trace_seq_ + 1),
+                         entries_.size() - submitted_, submitted_ + in_flight_, GetTickCount64());
+        }
         uint32_t requests = 0;
         uint64_t source_bytes = 0, destination_bytes = 0;
         for (size_t i = submitted_; i < entries_.size(); ++i) {
             Entry& e = entries_[i];
+            if (trace_batch) {
+                e.trace_seq = ++trace_seq_;
+                if (e.type == Entry::Type::Request) {
+                    std::fprintf(stderr, "[rt] dstorage trace: request q=%p seq=%llu file=%p off=%llu src=%u "
+                                         "dst=%u dest=%p opts=%llx\n",
+                                 static_cast<void*>(this), static_cast<unsigned long long>(e.trace_seq),
+                                 static_cast<void*>(e.file), static_cast<unsigned long long>(e.file ? e.request.FileOffset : 0),
+                                 e.request.SourceSize, e.request.DestinationSize, e.request.Destination,
+                                 static_cast<unsigned long long>(e.request.Options.AsUINT64));
+                } else {
+                    const char* kind = e.type == Entry::Type::Status ? "status" :
+                                       e.type == Entry::Type::Signal ? "signal" : "event";
+                    std::fprintf(stderr, "[rt] dstorage trace: notify q=%p seq=%llu kind=%s\n", static_cast<void*>(this),
+                                 static_cast<unsigned long long>(e.trace_seq), kind);
+                }
+            }
             if (e.file) e.file_counted = e.file->add_pending();
             if (e.counted) {
                 ++requests;
@@ -710,41 +871,120 @@ private:
         }
     }
 
+    // Only validated, bounded uncompressed file reads go through staging. Other requests keep their usual path.
+    static bool can_read_ahead(const Entry& e) {
+        const auto& r = e.request;
+        const uint64_t o = r.Options.AsUINT64;
+        const bool ok_opts = o == 0 || o == options::kDestinationPages;
+        const bool has_dst = (o & options::kDestinationPages) ? (r.DestinationPageArray != nullptr)
+                                                              : (r.Destination != nullptr);
+        return e.type == Entry::Type::Request && !e.cancelled && SUCCEEDED(e.enqueue_error) && e.file_counted &&
+               ok_opts && r.IntermediateSize == 0 && has_dst && r.SourceSize != 0 &&
+               r.SourceSize == r.DestinationSize && r.SourceSize <= kParallelReadBytes;
+    }
+
+    void take_next(size_t lane) {
+        ParallelRead& read = reads_[lane];
+        read.entry = std::move(entries_.front());
+        read.queue = this;
+        read.lane = lane;
+        entries_.pop_front();
+        --submitted_;
+        ++in_flight_;
+    }
+
+    static void CALLBACK fetch_callback(PTP_CALLBACK_INSTANCE, void* context) {
+        auto& read = *static_cast<ParallelRead*>(context);
+        read.queue->fetch_read(read);
+    }
+
+    void fetch_read(ParallelRead& read) {
+        {
+            std::lock_guard lock(mutex_);
+            read.can_cancel = false;
+        }
+        const Entry& e = read.entry;
+        if (!e.cancelled) {
+            try {
+                read.bytes.resize(e.request.SourceSize);
+            } catch (const std::bad_alloc&) {
+                // An empty staging buffer sends this request through the normal read path at retirement.
+            }
+            if (!read.bytes.empty()) {
+                set_pending(+1);
+                read.started = e.trace_seq ? GetTickCount64() : 0;
+                const auto start = profile_start();
+                read.result = read_file_range(e.file->reader_handle(read.lane), e.request.FileOffset,
+                                              read.bytes.data(), e.request.SourceSize);
+                if (profile_enabled()) read.io_time = ProfileClock::now() - start;
+                if (e.trace_seq) read.read_end = GetTickCount64();
+            }
+        }
+        std::lock_guard lock(mutex_);
+        read.ready = true;
+        fetched_.notify_one();
+    }
+
+    void retire(ParallelRead& read) {
+        process(read.entry, read.bytes.empty() ? nullptr : &read);
+        release_references(read.entry);
+        std::lock_guard lock(mutex_);
+        read = {};
+        --in_flight_;
+        space_.notify_all();
+        if (entries_.empty() && in_flight_ == 0) {
+            idle_.notify_all();
+            static std::atomic<uint64_t> last_idle_logged{0};
+            const uint64_t done = diag_done_count_.load(std::memory_order_relaxed);
+            if (done >= 8700 && done != last_idle_logged.exchange(done, std::memory_order_relaxed)) {
+                std::lock_guard stats_lock(stats().mutex);
+                std::fprintf(stderr, "[rt] diag: dstorage worker drained idle done=%llu errors=%u\n",
+                             static_cast<unsigned long long>(done), stats().s.ErrorCount);
+            }
+        }
+    }
+
     void run() {
+        const size_t width = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_FILE ? parallel_read_width() : 1;
         for (;;) {
-            Entry e;
+            size_t count = 1;
             {
                 std::unique_lock lock(mutex_);
                 work_.wait(lock, [&] { return submitted_ > 0 || closed_; });
                 if (submitted_ == 0) return;  // closed and drained
-                e = std::move(entries_.front());
-                entries_.pop_front();
-                --submitted_;
-                in_flight_ = true;
-            }
-            process(e);
-            release_references(e);
-            {
-                std::lock_guard lock(mutex_);
-                in_flight_ = false;
-                space_.notify_all();
-                if (entries_.empty()) {
-                    idle_.notify_all();
-                    static std::atomic<uint64_t> last_idle_logged{0};
-                    const uint64_t done = diag_done_count_.load(std::memory_order_relaxed);
-                    if (done >= 8700 && done != last_idle_logged.exchange(done, std::memory_order_relaxed)) {
-                        std::fprintf(stderr, "[rt] diag: dstorage worker drained idle done=%llu errors=%u\n",
-                                     static_cast<unsigned long long>(done), stats().s.ErrorCount);
+                take_next(0);
+                if (width > 1 && can_read_ahead(reads_[0].entry)) {
+                    size_t bytes = reads_[0].entry.request.SourceSize;
+                    while (count < width && submitted_ && can_read_ahead(entries_.front()) &&
+                           entries_.front().request.SourceSize <= kParallelBatchBytes - bytes) {
+                        bytes += entries_.front().request.SourceSize;
+                        take_next(count++);
                     }
                 }
+                if (count > 1)
+                    for (size_t i = 0; i < count; ++i) reads_[i].can_cancel = true;
+            }
+            if (count > 1) {
+                for (size_t i = 0; i < count; ++i)
+                    if (!TrySubmitThreadpoolCallback(fetch_callback, &reads_[i], &read_pool().environment))
+                        fetch_read(reads_[i]);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (count > 1) {
+                    std::unique_lock lock(mutex_);
+                    fetched_.wait(lock, [&] { return reads_[i].ready; });
+                }
+                retire(reads_[i]);
             }
         }
     }
 
     // Runs on the worker. since_notify_ is the first failure since the last status entry or fence signal: the
     // HRESULT a status entry reports.
-    void process(Entry& e) {
+    void process(Entry& e, const ParallelRead* read) {
+        const ULONGLONG started = read ? read->started : e.trace_seq ? GetTickCount64() : 0;
         HRESULT hr = e.enqueue_error;
+        HRESULT status_result = S_OK;
         switch (e.type) {
             case Entry::Type::Request:
                 // A cancelled request is a success whatever else is wrong with it (the GDK: not counted as a failure).
@@ -752,8 +992,27 @@ private:
                     hr = S_OK;
                 } else if (SUCCEEDED(hr)) {
                     // Pending: processing has started and not completed (DSTORAGE_PRIORITY_STATS).
-                    set_pending(+1);
-                    hr = execute_request(e);
+                    const auto start = profile_start();
+                    if (read) {
+                        hr = read->result;
+                        if (SUCCEEDED(hr)) hr = write_destination(e.request, read->bytes.data(), read->bytes.size(), false);
+                    } else {
+                        set_pending(+1);
+                        hr = execute_request(e);
+                    }
+                    if (profile_enabled()) {
+                        profile_busy_ += ProfileClock::now() - start;
+                        if (read) {
+                            profile_busy_ += read->io_time;
+                            profile_read_ += read->io_time;
+                        }
+                        if (++profile_requests_ % 1000 == 0) {
+                            using Milliseconds = std::chrono::duration<double, std::milli>;
+                            std::fprintf(stderr, "[rt] profile: dstorage queue=%p requests=%u work=%.0f ms read=%.0f ms inflate=%.0f ms\n",
+                                         static_cast<void*>(this), profile_requests_, Milliseconds(profile_busy_).count(),
+                                         Milliseconds(profile_read_).count(), Milliseconds(profile_inflate_).count());
+                        }
+                    }
                     set_pending(-1);
                 }
                 if (e.file && e.file_counted) e.file->finish_pending();
@@ -761,7 +1020,8 @@ private:
                 break;
             case Entry::Type::Status:
                 if (SUCCEEDED(hr)) {
-                    e.status->complete(e.index, since_notify_);
+                    status_result = since_notify_;
+                    e.status->complete(e.index, status_result);
                     since_notify_ = S_OK;
                 }
                 break;
@@ -772,6 +1032,13 @@ private:
             case Entry::Type::Event:
                 if (SUCCEEDED(hr) && !SetEvent(e.event)) hr = HRESULT_FROM_WIN32(GetLastError());
                 break;
+        }
+        if (e.trace_seq) {
+            std::fprintf(stderr, "[rt] dstorage trace: done q=%p seq=%llu start_ms=%llu read_end_ms=%llu end_ms=%llu "
+                                 "hr=%08lx status=%08lx cancelled=%d\n",
+                         static_cast<void*>(this), static_cast<unsigned long long>(e.trace_seq), started,
+                         read ? read->read_end : 0, GetTickCount64(),
+                         static_cast<unsigned long>(hr), static_cast<unsigned long>(status_result), int(e.cancelled));
         }
         if (FAILED(hr)) {
             static std::atomic<uint64_t> fail_n{0};
@@ -790,6 +1057,7 @@ private:
         }
         const uint64_t dn = diag_done_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((dn % 200) == 0) {
+            std::lock_guard stats_lock(stats().mutex);
             std::fprintf(stderr, "[rt] diag: dstorage completed #%llu errors=%u\n",
                          static_cast<unsigned long long>(dn), stats().s.ErrorCount);
         }
@@ -806,8 +1074,8 @@ private:
             log_once("decompress", "BCPack and swizzle requests are not implemented yet (E_NOTIMPL)");
             return E_NOTIMPL;
         }
-        if (o & (options::kDestinationPages | options::kSourcePages)) {
-            log_once("pages", "physical-page requests are not implemented yet (E_NOTIMPL)");
+        if (o & options::kSourcePages) {
+            log_once("source_pages", "SourceIsPhysicalPages requests are not implemented yet (E_NOTIMPL)");
             return E_NOTIMPL;
         }
         const bool zlib = options::zlib(o);
@@ -819,15 +1087,17 @@ private:
         if (zlib ? r.DestinationSize <= r.SourceSize : r.DestinationSize != r.SourceSize)
             return E_DSTORAGE_INVALID_DESTINATION_SIZE;
         const bool memory = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
+        const bool dst_pages = (o & options::kDestinationPages) != 0;
         const uint64_t total = static_cast<uint64_t>(r.DestinationSize) + (memory ? r.SourceSize : 0u);
         if (total > kMaxRequestBytes) return E_DSTORAGE_REQUEST_TOO_LARGE;
-        // DSTORAGE_REQUEST: a buffer over 32 MiB is allowed only with 64 KiB or 2 MiB pages, which are not implemented
-        // yet (refused above). The source is never larger than the destination here (the same size without zlib,
-        // smaller with it), so this covers both buffers, and bounds the staging buffers of a zlib request too.
-        if (r.DestinationSize > kMax4kPageDestinationSize) return E_DSTORAGE_REQUEST_TOO_LARGE;
+        // DSTORAGE_REQUEST: a buffer over 32 MiB is allowed only with 64 KiB or 2 MiB pages. DestinationIsPhysicalPages
+        // exempts DestinationSize from the 32 MiB cap (still bounded by kMaxRequestBytes above); SourceIsPhysicalPages
+        // is still E_NOTIMPL, so a memory source remains capped at 32 MiB.
+        if (!dst_pages && r.DestinationSize > kMax4kPageDestinationSize) return E_DSTORAGE_REQUEST_TOO_LARGE;
+        if (memory && r.SourceSize > kMax4kPageDestinationSize) return E_DSTORAGE_REQUEST_TOO_LARGE;
         // DSTORAGE_REQUEST: with ZlibDecompress the file offset must be 16-byte aligned.
         if (zlib && !memory && r.FileOffset % 16 != 0) return E_DSTORAGE_INVALID_FILE_OFFSET;
-        if (!r.Destination) return E_INVALIDARG;
+        if (dst_pages ? !r.DestinationPageArray : !r.Destination) return E_INVALIDARG;
         if (memory) {
             if (!r.Source) return E_INVALIDARG;
         } else {
@@ -836,14 +1106,53 @@ private:
         }
         if (zlib) return inflate_request(e, memory);
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
-        if (memory) return guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
-        return read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
+        if (memory) return write_destination(r, r.Source, r.SourceSize, true);
+        if (dst_pages) return read_physical_request(e);
+        return read_request(e, r.Destination);
+    }
+
+    static bool profile_enabled() {
+        static const bool enabled = std::getenv("LEONIDA_STARTUP_PROFILE") != nullptr;
+        return enabled;
+    }
+    static ProfileClock::time_point profile_start() {
+        return profile_enabled() ? ProfileClock::now() : ProfileClock::time_point{};
+    }
+    HRESULT read_request(const Entry& e, void* destination) {
+        const auto start = profile_start();
+        const HRESULT hr = read_file_range(e.file->handle(), e.request.FileOffset, destination, e.request.SourceSize);
+        if (profile_enabled()) profile_read_ += ProfileClock::now() - start;
+        return hr;
+    }
+
+    HRESULT read_physical_request(const Entry& e) {
+        const DSTORAGE_REQUEST& r = e.request;
+        if (const HRESULT hr = check_file_range(e.file->handle(), r.FileOffset, r.SourceSize); FAILED(hr))
+            return hr;
+        std::vector<uint64_t> page_ids;
+        if (const HRESULT hr = read_page_array(r, page_ids); FAILED(hr)) return hr;
+        struct ReadCtx {
+            Queue* self;
+            HANDLE handle;
+            uint64_t file_offset;
+        } read_ctx{this, e.file->handle(), r.FileOffset};
+        const auto read_chunk = [](void* raw, void* dst, size_t bytes, size_t done) -> HRESULT {
+            auto* ctx = static_cast<ReadCtx*>(raw);
+            const auto start = profile_start();
+            const HRESULT hr =
+                read_file_range(ctx->handle, ctx->file_offset + done, dst, static_cast<uint32_t>(bytes));
+            if (profile_enabled()) ctx->self->profile_read_ += ProfileClock::now() - start;
+            return hr;
+        };
+        return rt::xmem::access_physical_pages(page_ids.data(), page_ids.size(), r.DestinationPageOffset,
+                                               r.DestinationSize, read_chunk, &read_ctx);
     }
 
     // A zlib request whose checks have passed: the source (SourceSize bytes of the file or of memory) goes into a
     // staging buffer, inflates there, and only a result of exactly DestinationSize bytes is copied to the destination.
     // So a failed stream leaves the destination as it was, and a memory source that overlaps its destination is safe.
-    // Both buffers are at most 32 MiB (execute_request). The stream is RFC 1950: the two header bytes, the deflate
+    // Non-physical-page destinations and memory sources are at most 32 MiB (execute_request); DestinationIsPhysicalPages
+    // may inflate up to 1 GiB. The stream is RFC 1950: the two header bytes, the deflate
     // data, the Adler-32 of the result; bytes after the Adler-32 are not read. A failure is the matching
     // dstorageerr.h code: a bad header (not deflate, a window over 32 KiB, a bad check value or a preset dictionary)
     // E_DSTORAGE_ZLIB_BAD_HEADER, bad or truncated deflate data E_DSTORAGE_ZLIB_BAD_DATA, an Adler-32 mismatch
@@ -861,15 +1170,16 @@ private:
         if (r.SourceSize != 0) {
             if (memory) {
                 if (!guarded_move(source.data(), r.Source, r.SourceSize)) return E_DSTORAGE_ACCESS_VIOLATION;
-            } else if (const HRESULT hr = read_file_range(e.file->handle(), r.FileOffset, source.data(), r.SourceSize);
-                       FAILED(hr)) {
+            } else if (const HRESULT hr = read_request(e, source.data()); FAILED(hr)) {
                 return hr;
             }
         }
         log_once("zlib", "zlib requests are inflated on the CPU (RFC 1950, leonida::zlib_inflate)");
         set_decompression_pending(+1);
         leonida::ZlibError why = leonida::ZlibError::none;
+        const auto start = profile_start();
         const bool inflated = leonida::zlib_inflate(source, result, r.DestinationSize, &why);
+        if (profile_enabled()) profile_inflate_ += ProfileClock::now() - start;
         set_decompression_pending(-1);
         HRESULT hr = S_OK;
         if (!inflated) {
@@ -887,7 +1197,7 @@ private:
             ++stats().s.DecompressionErrors;
             return hr;
         }
-        return guarded_move(r.Destination, result.data(), result.size()) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        return write_destination(r, result.data(), result.size(), false);
     }
 
     void set_pending(int delta) {
@@ -972,12 +1282,17 @@ private:
 
     std::atomic<ULONG> refs_{1};
     const DSTORAGE_QUEUE_DESC1 desc_;
+    // Cumulative worker timings, accessed only by the queue's worker thread.
+    ProfileClock::duration profile_busy_{}, profile_read_{}, profile_inflate_{};
+    unsigned profile_requests_ = 0;
+    uint64_t trace_seq_ = 0;  // assigned in submit_locked
     std::mutex close_mutex_;  // one Close at a time
     std::mutex mutex_;        // entries_, submitted_, in_flight_, closing_, closed_
-    std::condition_variable work_, space_, idle_;
+    std::condition_variable work_, space_, idle_, fetched_;
     std::deque<Entry> entries_;
+    std::array<ParallelRead, kMaxParallelReads> reads_;
     size_t submitted_ = 0;  // the first submitted_ entries are submitted
-    bool in_flight_ = false;
+    size_t in_flight_ = 0;
     bool closing_ = false;
     bool closed_ = false;
     std::thread worker_;
@@ -1062,6 +1377,11 @@ public:
         if (!f) {
             CloseHandle(h);
             return E_OUTOFMEMORY;
+        }
+        if (trace_requests()) {
+            const std::wstring& wide = f->path();
+            const std::string name = rt::startup_trace::detail::utf8_from_wide(wide.data(), static_cast<int>(wide.size()));
+            std::fprintf(stderr, "[rt] dstorage trace: open file=%p path=%s\n", static_cast<void*>(f), name.c_str());
         }
         *ppv = static_cast<IDStorageFileX*>(f);
         return S_OK;

@@ -21,6 +21,8 @@
 
 #include "shims.h"
 #include "startup_trace.h"
+#include "xmem.h"
+#include "../src/title_page_watch.h"
 
 namespace {
 
@@ -152,14 +154,16 @@ void test_virtual_query(XMemVirtualQueryFn query) {
     check(written != 0 && contains_local,
           "XMemVirtualQuery fills MEMORY_BASIC_INFORMATION with a region containing the local");
 
-    bool tail_zero = true;
-    for (size_t i = sizeof(info); i < sizeof(out); ++i) {
+    uint64_t xmem_flags = 0;
+    std::memcpy(&xmem_flags, out + 0x30, sizeof(xmem_flags));
+    bool tail_zero = xmem_flags == 3;
+    for (size_t i = 0x38; i < sizeof(out); ++i) {
         if (out[i] != 0) {
             tail_zero = false;
             break;
         }
     }
-    check(written != 0 && tail_zero, "XMemVirtualQuery leaves the 64-byte output tail zero");
+    check(written != 0 && tail_zero, "XMemVirtualQuery sets xmem_flags=3 at +0x30 and leaves bytes 0x38..0x3f zero");
 
     alignas(64) uint8_t bad_out[64];
     std::memset(bad_out, 0xa5, sizeof(bad_out));
@@ -438,6 +442,170 @@ void test_physical_pages(const PhysicalApi& api) {
     check(api.allocate(0x280, &zero_count, nullptr) == TRUE, "allocating zero pages succeeds");
     check(api.allocate(0x280, nullptr, pages) == FALSE, "a null count fails");
     // The windows were split into one placeholder per page; the process exit releases them.
+}
+
+std::vector<std::pair<uintptr_t, uintptr_t>> g_reopened;
+
+void record_reopen(uintptr_t begin, uintptr_t end) { g_reopened.emplace_back(begin, end); }
+
+void test_access_physical_pages(const PhysicalApi& api) {
+    uint64_t a[2]{}, b[1]{};
+    uint64_t n_a = 2, n_b = 1;
+    check(api.allocate(0x280, &n_a, a) == TRUE && n_a == 2, "access_physical_pages: allocate a[0..1]");
+    check(api.allocate(0x280, &n_b, b) == TRUE && n_b == 1, "access_physical_pages: allocate b[0]");
+
+    struct LogCtx {
+        int calls = 0;
+        std::vector<size_t> bytes;
+        std::vector<size_t> done;
+        std::vector<uint8_t> payload;
+        HRESULT fail_hr = S_OK;
+    };
+    const auto write_cb = [](void* raw, void* dst, size_t bytes, size_t done) -> HRESULT {
+        auto* ctx = static_cast<LogCtx*>(raw);
+        ++ctx->calls;
+        ctx->bytes.push_back(bytes);
+        ctx->done.push_back(done);
+        if (FAILED(ctx->fail_hr)) return ctx->fail_hr;
+        std::memcpy(dst, ctx->payload.data() + done, bytes);
+        return S_OK;
+    };
+
+    // size == 0 -> S_OK, 0 callback calls.
+    {
+        LogCtx ctx;
+        check(rt::xmem::access_physical_pages(nullptr, 0, 0, 0, write_cb, &ctx) == S_OK && ctx.calls == 0,
+              "access_physical_pages(size=0) returns S_OK without invoking callback");
+    }
+
+    // Invalid arguments -> E_INVALIDARG, 0 callback calls.
+    {
+        LogCtx ctx;
+        check(rt::xmem::access_physical_pages(a, 2, 0, 16, nullptr, &ctx) == E_INVALIDARG,
+              "access_physical_pages(null fn) -> E_INVALIDARG");
+        check(rt::xmem::access_physical_pages(nullptr, 1, 0, 16, write_cb, &ctx) == E_INVALIDARG && ctx.calls == 0,
+              "access_physical_pages(null page_ids) -> E_INVALIDARG");
+        check(rt::xmem::access_physical_pages(a, 1, static_cast<uint16_t>(kPage64k - 8), 16, write_cb, &ctx) ==
+                      E_INVALIDARG &&
+                  ctx.calls == 0,
+              "access_physical_pages(page_count < needed) -> E_INVALIDARG");
+        check(rt::xmem::access_physical_pages(a, 2, 1, (std::numeric_limits<size_t>::max)(), write_cb, &ctx) ==
+                      E_INVALIDARG &&
+                  ctx.calls == 0,
+              "access_physical_pages(overflow) -> E_INVALIDARG");
+
+        uint64_t freed = 0, one = 1;
+        check(api.allocate(0x280, &one, &freed) == TRUE && api.free_pages(1, &freed) == TRUE,
+              "allocate and free temp page for access_physical_pages");
+        const uint64_t bad_zero[2] = {a[0], 0};
+        const uint64_t bad_bogus[2] = {a[0], 0x1fffff0};
+        const uint64_t bad_freed[2] = {a[0], freed};
+        check(rt::xmem::access_physical_pages(bad_zero, 2, static_cast<uint16_t>(kPage64k - 8), 16, write_cb, &ctx) ==
+                      E_INVALIDARG &&
+                  ctx.calls == 0,
+              "access_physical_pages(page ID 0) -> E_INVALIDARG before any callback");
+        check(rt::xmem::access_physical_pages(bad_bogus, 2, static_cast<uint16_t>(kPage64k - 8), 16, write_cb, &ctx) ==
+                      E_INVALIDARG &&
+                  ctx.calls == 0,
+              "access_physical_pages(bogus page ID) -> E_INVALIDARG before any callback");
+        check(rt::xmem::access_physical_pages(bad_freed, 2, static_cast<uint16_t>(kPage64k - 8), 16, write_cb, &ctx) ==
+                      E_INVALIDARG &&
+                  ctx.calls == 0,
+              "access_physical_pages(freed page ID) -> E_INVALIDARG before any callback");
+    }
+
+    // Coalescing across [a[0], a[1], b[0]] -> 2 runs.
+    auto* const win1 = static_cast<uint8_t*>(
+        api.virtual_alloc(nullptr, 3 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE));
+    auto* const win2 = static_cast<uint8_t*>(
+        api.virtual_alloc(nullptr, 2 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE));
+    check(win1 != nullptr && win2 != nullptr, "reserve windows for access_physical_pages tests");
+    if (win1 && win2) {
+        const uint64_t seq[3] = {a[0], a[1], b[0]};
+        LogCtx ctx;
+        ctx.payload.resize(kPage64k + 32);
+        for (size_t i = 0; i < ctx.payload.size(); ++i) ctx.payload[i] = static_cast<uint8_t>((i * 7 + 3) & 0xffu);
+        const HRESULT hr =
+            rt::xmem::access_physical_pages(seq, 3, static_cast<uint16_t>(kPage64k - 16), ctx.payload.size(), write_cb,
+                                            &ctx);
+        check(hr == S_OK && ctx.calls == 2, "coalesces [a[0], a[1]] into run 1 and [b[0]] into run 2");
+        check(ctx.bytes.size() == 2 && ctx.bytes[0] == kPage64k + 16 && ctx.bytes[1] == 16 && ctx.done[0] == 0 &&
+                  ctx.done[1] == kPage64k + 16,
+              "coalesced chunk sizes and cumulative done offsets match");
+        check(api.map(win1, 3, seq) == win1, "map [a[0], a[1], b[0]] to verify bytes");
+        check(std::memcmp(win1 + kPage64k - 16, ctx.payload.data(), ctx.payload.size()) == 0,
+              "access_physical_pages wrote exact bytes across both sections");
+        check(api.map(win1, 3, nullptr) == win1, "unmap win1");
+
+        // Callback error propagation.
+        LogCtx err_ctx;
+        err_ctx.fail_hr = E_ABORT;
+        check(rt::xmem::access_physical_pages(seq, 3, static_cast<uint16_t>(kPage64k - 16), ctx.payload.size(),
+                                              write_cb, &err_ctx) == E_ABORT &&
+                  err_ctx.calls == 1,
+              "callback failure stops further runs and returns callback HRESULT");
+
+        // leonida::kernel_writes::reopen on mapped + aliased views.
+        check(api.map(win1, 2, a) == win1, "map a[0..1] at win1");
+        check(api.map(win2, 1, &a[1]) == win2, "alias a[1] at win2");
+        g_reopened.clear();
+        leonida::kernel_writes::set_opener(&record_reopen);
+        LogCtx reopen_ctx;
+        reopen_ctx.payload.assign(kPage64k, 0x5E);
+        check(rt::xmem::access_physical_pages(a, 2, 0x8000, kPage64k, write_cb, &reopen_ctx) == S_OK,
+              "access_physical_pages with mapped + aliased views succeeds");
+        leonida::kernel_writes::set_opener(nullptr);
+        auto covers = [&](uintptr_t want_begin, uintptr_t want_end) {
+            for (const auto& [b_va, e_va] : g_reopened) {
+                if (b_va <= want_begin && e_va >= want_end) return true;
+            }
+            return false;
+        };
+        const uintptr_t w1 = reinterpret_cast<uintptr_t>(win1);
+        const uintptr_t w2 = reinterpret_cast<uintptr_t>(win2);
+        check(covers(w1 + 0x8000, w1 + 0x18000) && covers(w2, w2 + 0x8000),
+              "leonida::kernel_writes::reopen covers both mapped view and alias view");
+        check(api.map(win1, 2, nullptr) == win1 && api.map(win2, 1, nullptr) == win2, "unmap reopen test windows");
+    }
+
+    // kMaxViewPages (1024) run splitting on 1025 contiguous pages.
+    {
+        constexpr uint64_t kPages = 1025;
+        std::vector<uint64_t> many(kPages);
+        uint64_t cnt = kPages;
+        check(api.allocate(0x280, &cnt, many.data()) == TRUE && cnt == kPages,
+              "allocate 1025 contiguous physical pages for kMaxViewPages split test");
+        struct SplitCtx {
+            int calls = 0;
+            std::vector<size_t> bytes;
+            std::vector<size_t> done;
+        } split_ctx;
+        const auto split_cb = [](void* raw, void* dst, size_t bytes, size_t done) -> HRESULT {
+            auto* c = static_cast<SplitCtx*>(raw);
+            ++c->calls;
+            c->bytes.push_back(bytes);
+            c->done.push_back(done);
+            static_cast<uint8_t*>(dst)[0] = static_cast<uint8_t>(c->calls);
+            static_cast<uint8_t*>(dst)[bytes - 1] = static_cast<uint8_t>(c->calls + 0x80);
+            return S_OK;
+        };
+        const size_t total = size_t{1024} * kPage64k + 64;
+        const HRESULT hr = rt::xmem::access_physical_pages(many.data(), many.size(), 0, total, split_cb, &split_ctx);
+        check(hr == S_OK && split_ctx.calls == 2 && split_ctx.bytes.size() == 2 &&
+                  split_ctx.bytes[0] == size_t{1024} * kPage64k && split_ctx.bytes[1] == 64 &&
+                  split_ctx.done[0] == 0 && split_ctx.done[1] == size_t{1024} * kPage64k,
+              "1025 contiguous pages split at kMaxViewPages (1024) into 2 runs");
+        if (win1) {
+            const uint64_t check_pages[2] = {many[0], many[1024]};
+            check(api.map(win1, 2, check_pages) == win1, "map boundary pages 0 and 1024");
+            check(win1[0] == 1 && win1[kPage64k] == 2 && win1[kPage64k + 63] == 0x82,
+                  "kMaxViewPages split wrote exact boundary bytes");
+            check(api.map(win1, 2, nullptr) == win1, "unmap boundary pages");
+        }
+        check(api.free_pages(kPages, many.data()) == TRUE, "free 1025 physical pages");
+    }
+
+    check(api.free_pages(2, a) == TRUE && api.free_pages(1, b) == TRUE, "free access_physical_pages test pages");
 }
 
 // The placeholder flags pass through: reserve a placeholder, carve windows and committed memory out of it.
@@ -748,6 +916,7 @@ int main() {
         test_physical_pages(physical);
         test_placeholders(physical);
         test_write_combine_window(physical);
+        test_access_physical_pages(physical);
     }
 
     print_result();

@@ -418,8 +418,8 @@ void test_reads_and_errors(Env& env) {
         r.Options.Reserved = 1;
         cases.push_back({r, E_DSTORAGE_RESERVED_FIELDS, "a reserved option bit"});
         r = file_request(b, 0, few.data(), 8);
-        r.Options.DestinationIsPhysicalPages = 1;
-        cases.push_back({r, E_NOTIMPL, "physical pages are not implemented yet"});
+        r.Options.SourceIsPhysicalPages = 1;
+        cases.push_back({r, E_NOTIMPL, "source physical pages are not implemented yet"});
         r = file_request(b, 0, few.data(), 8);
         r.IntermediateSize = 4;
         cases.push_back({r, E_DSTORAGE_INVALID_INTERMEDIATE_SIZE, "IntermediateSize without zlib and BCPack"});
@@ -570,6 +570,29 @@ void test_cancel(Env& env) {
     s->Release();
     q->Release();
     b->Release();
+}
+
+void test_overlapping_file_destinations(Env& env) {
+    auto* file = open(env, L"GAME:\\data\\b.bin");
+    auto* queue = make_queue(env, 0x80, false);
+    auto* status = make_status(env, 1);
+    std::vector<uint8_t> out(12);
+    // The two successful reads write overlapping ranges. The middle request must fail in queue order.
+    const DSTORAGE_REQUEST reads[] = {file_request(file, 0, out.data(), 8),
+                                      file_request(file, env.b.size() - 2, out.data() + 2, 8),
+                                      file_request(file, 97, out.data() + 4, 8)};
+    for (const auto& read : reads) queue->EnqueueRequest(&read);
+    queue->EnqueueStatus(status, 0);
+    queue->Submit();
+    file->Close();  // waits for the submitted reads, including the writes from staging
+    check(wait_complete(status, 0), "status follows the overlapping file reads");
+    check_hr(status->GetHResult(0), E_DSTORAGE_END_OF_FILE, "status reports the failed read");
+    check(std::memcmp(out.data(), env.b.data(), 4) == 0 &&
+              std::memcmp(out.data() + 4, env.b.data() + 97, 8) == 0,
+          "prefetched file reads write overlapping destinations in queue order");
+    status->Release();
+    queue->Release();
+    file->Release();
 }
 
 void test_auto_submit_and_full_queue(Env& env) {
@@ -1217,6 +1240,610 @@ void test_zlib(Env& env) {
     check(after.PendingDecompressionRequestCount == 0, "no decompression is pending afterwards");
 }
 
+std::vector<uint8_t> multi_stored_with_dynamic_tail(const std::vector<uint8_t>& prefix,
+                                                  const std::vector<uint8_t>& dynamic_plain) {
+    std::vector<uint8_t> z = {0x78, 0x01};
+    size_t offset = 0;
+    while (offset < prefix.size()) {
+        const size_t remaining = prefix.size() - offset;
+        const uint16_t n = static_cast<uint16_t>((std::min)(remaining, size_t{65535}));
+        z.push_back(0);  // BFINAL=0, BTYPE=00 (stored)
+        z.push_back(static_cast<uint8_t>(n));
+        z.push_back(static_cast<uint8_t>(n >> 8));
+        const uint16_t nlen = static_cast<uint16_t>(~n);
+        z.push_back(static_cast<uint8_t>(nlen));
+        z.push_back(static_cast<uint8_t>(nlen >> 8));
+        z.insert(z.end(), prefix.begin() + static_cast<ptrdiff_t>(offset),
+                 prefix.begin() + static_cast<ptrdiff_t>(offset + n));
+        offset += n;
+    }
+    z.insert(z.end(), std::begin(kZlibDynamic) + 2, std::end(kZlibDynamic) - 4);
+    std::vector<uint8_t> plain = prefix;
+    plain.insert(plain.end(), dynamic_plain.begin(), dynamic_plain.end());
+    const uint32_t sum = adler32(plain);
+    for (int shift = 24; shift >= 0; shift -= 8) z.push_back(static_cast<uint8_t>(sum >> shift));
+    return z;
+}
+
+void test_physical_pages(Env& env) {
+    using XMemVirtualAllocFn = void*(WINAPI*)(void*, SIZE_T, DWORD, ULONGLONG, DWORD);
+    using XMemAllocatePhysicalPagesFn = BOOL(WINAPI*)(uint64_t, uint64_t*, uint64_t*);
+    using XMemFreePhysicalPagesFn = BOOL(WINAPI*)(uint64_t, const uint64_t*);
+    using XMemMapPhysicalPagesFn = void*(WINAPI*)(void*, uint64_t, const uint64_t*);
+
+    const auto xmem_valloc = reinterpret_cast<XMemVirtualAllocFn>(rt::shims::find("xmem.dll", "XMemVirtualAlloc"));
+    const auto xmem_alloc_pages =
+        reinterpret_cast<XMemAllocatePhysicalPagesFn>(rt::shims::find("xmem.dll", "XMemAllocatePhysicalPages"));
+    const auto xmem_free_pages =
+        reinterpret_cast<XMemFreePhysicalPagesFn>(rt::shims::find("xmem.dll", "XMemFreePhysicalPages"));
+    const auto xmem_map_pages =
+        reinterpret_cast<XMemMapPhysicalPagesFn>(rt::shims::find("xmem.dll", "XMemMapPhysicalPages"));
+    check(xmem_valloc && xmem_alloc_pages && xmem_free_pages && xmem_map_pages,
+          "physical-page xmem exports are registered for dstorage_test");
+    if (!xmem_valloc || !xmem_alloc_pages || !xmem_free_pages || !xmem_map_pages) return;
+
+    constexpr DWORD kXmem64kPages = 0x20400000;
+    constexpr SIZE_T kPage64k = 0x10000;
+
+    auto* const scratch_win = static_cast<uint8_t*>(
+        xmem_valloc(nullptr, 4 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE));
+    auto* const mapped_win = static_cast<uint8_t*>(
+        xmem_valloc(nullptr, 4 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE));
+    check(scratch_win != nullptr && mapped_win != nullptr, "reserve 64 KiB physical-page test windows");
+    if (!scratch_win || !mapped_win) return;
+
+    auto fill_pages = [&](const uint64_t* pages, uint64_t count, uint8_t byte) {
+        check(xmem_map_pages(scratch_win, count, pages) == scratch_win, "map pages for fill");
+        std::memset(scratch_win, byte, static_cast<size_t>(count * kPage64k));
+        check(xmem_map_pages(scratch_win, count, nullptr) == scratch_win, "unmap pages after fill");
+    };
+    auto read_pages = [&](const uint64_t* pages, uint64_t count) {
+        std::vector<uint8_t> out(static_cast<size_t>(count * kPage64k));
+        check(xmem_map_pages(scratch_win, count, pages) == scratch_win, "map pages for readback");
+        std::memcpy(out.data(), scratch_win, out.size());
+        check(xmem_map_pages(scratch_win, count, nullptr) == scratch_win, "unmap pages after readback");
+        return out;
+    };
+    auto all_byte = [](const uint8_t* ptr, size_t len, uint8_t want) {
+        for (size_t i = 0; i < len; ++i)
+            if (ptr[i] != want) return false;
+        return true;
+    };
+
+    uint64_t a[3]{}, b[2]{}, c[2]{};
+    uint64_t n_a = 3, n_b = 2, n_c = 2;
+    check(xmem_alloc_pages(0x280, &n_a, a) == TRUE && n_a == 3, "allocate 3 physical pages a[0..2]");
+    check(xmem_alloc_pages(0x280, &n_b, b) == TRUE && n_b == 2, "allocate 2 physical pages b[0..1]");
+    check(xmem_alloc_pages(0x280, &n_c, c) == TRUE && n_c == 2, "allocate 2 physical pages c[0..1]");
+
+    IDStorageFileX* big_f = open(env, L"GAME:\\data\\big.bin");
+    IDStorageFileX* b_f = open(env, L"GAME:\\data\\b.bin");
+    IDStorageQueueX2* fq = make_queue(env, 0x80, false);
+    IDStorageQueueX2* mq = make_queue(env, 0x80, false, DSTORAGE_REQUEST_SOURCE_MEMORY, DSTORAGE_PRIORITY_REALTIME);
+    IDStorageStatusArrayX* s = make_status(env, 16);
+
+    // 1. Direct file read (0x200000) into pre-mapped pages crossing a page boundary with surrounding bytes untouched.
+    {
+        fill_pages(c, 2, 0xA5);
+        check(xmem_map_pages(mapped_win, 2, c) == mapped_win, "pre-map c[0..1]");
+        ULONG_PTR page_ids[2] = {static_cast<ULONG_PTR>(c[0]), static_cast<ULONG_PTR>(c[1])};
+        DSTORAGE_REQUEST r{};
+        r.Options.DestinationIsPhysicalPages = 1;
+        r.DestinationPageArray = page_ids;
+        r.DestinationPageOffset = static_cast<UINT16>(kPage64k - 40);
+        r.DestinationSize = 100;
+        r.File = big_f;
+        r.FileOffset = 123;
+        r.SourceSize = 100;
+        fq->EnqueueRequest(&r);
+        fq->EnqueueStatus(s, 0);
+        fq->Submit();
+        check(wait_complete(s, 0), "0x200000 pre-mapped cross-page read completes");
+        check_hr(s->GetHResult(0), S_OK, "0x200000 pre-mapped cross-page read succeeds");
+        check(all_byte(mapped_win, kPage64k - 40, 0xA5), "0x200000 leaves prefix before DestinationPageOffset untouched");
+        check(std::memcmp(mapped_win + kPage64k - 40, env.big.data() + 123, 100) == 0,
+              "0x200000 writes exact bytes across physical page boundary");
+        check(all_byte(mapped_win + kPage64k + 60, kPage64k - 60, 0xA5), "0x200000 leaves suffix untouched");
+        check(xmem_map_pages(mapped_win, 2, nullptr) == mapped_win, "unmap c[0..1]");
+    }
+
+    // 2. Direct file read (0x200000) into unmapped, non-contiguous & cross-allocation pages (>2 MiB? 131,172 bytes).
+    {
+        const uint64_t mixed[3] = {a[2], b[0], a[0]};
+        fill_pages(mixed, 3, 0x5A);
+        ULONG_PTR page_ids[3] = {static_cast<ULONG_PTR>(mixed[0]), static_cast<ULONG_PTR>(mixed[1]),
+                                 static_cast<ULONG_PTR>(mixed[2])};
+        constexpr uint32_t kLen = 2 * static_cast<uint32_t>(kPage64k) + 100;
+        DSTORAGE_REQUEST r{};
+        r.Options.AsUINT64 = options::kDestinationPages;
+        r.DestinationPageArray = page_ids;
+        r.DestinationPageOffset = 50;
+        r.DestinationSize = kLen;
+        r.File = big_f;
+        r.FileOffset = 4096;
+        r.SourceSize = kLen;
+        fq->EnqueueRequest(&r);
+        fq->EnqueueStatus(s, 1);
+        fq->Submit();
+        check(wait_complete(s, 1), "0x200000 unmapped cross-allocation read completes");
+        check_hr(s->GetHResult(1), S_OK, "0x200000 unmapped cross-allocation read succeeds");
+        const std::vector<uint8_t> got = read_pages(mixed, 3);
+        check(all_byte(got.data(), 50, 0x5A), "0x200000 unmapped prefix untouched");
+        check(std::memcmp(got.data() + 50, env.big.data() + 4096, kLen) == 0,
+              "0x200000 writes 2*64K+100 bytes across non-contiguous cross-allocation pages");
+        check(all_byte(got.data() + 50 + kLen, 3 * kPage64k - (50 + kLen), 0x5A), "0x200000 unmapped suffix untouched");
+    }
+
+    // 3. Direct memory copy (0x600000): unmapped cross-allocation and pre-mapped self-aliasing view.
+    {
+        const uint64_t dst_pages[2] = {b[1], a[1]};
+        fill_pages(dst_pages, 2, 0x33);
+        const std::vector<uint8_t> mem_src = pattern(kPage64k + 10, 11);
+        ULONG_PTR page_ids[2] = {static_cast<ULONG_PTR>(dst_pages[0]), static_cast<ULONG_PTR>(dst_pages[1])};
+        DSTORAGE_REQUEST r{};
+        r.Options.AsUINT64 = options::kDestinationPages | options::kSourceMemory;
+        r.DestinationPageArray = page_ids;
+        r.DestinationPageOffset = static_cast<UINT16>(kPage64k - 70);
+        r.DestinationSize = static_cast<UINT32>(mem_src.size());
+        r.Source = mem_src.data();
+        r.SourceSize = static_cast<UINT32>(mem_src.size());
+        mq->EnqueueRequest(&r);
+        mq->EnqueueStatus(s, 2);
+        mq->Submit();
+        check(wait_complete(s, 2), "0x600000 unmapped memory copy completes");
+        check_hr(s->GetHResult(2), S_OK, "0x600000 unmapped memory copy succeeds");
+        const std::vector<uint8_t> got = read_pages(dst_pages, 2);
+        check(all_byte(got.data(), kPage64k - 70, 0x33), "0x600000 prefix untouched");
+        check(std::memcmp(got.data() + kPage64k - 70, mem_src.data(), mem_src.size()) == 0,
+              "0x600000 writes cross-allocation pages");
+        check(all_byte(got.data() + kPage64k - 70 + mem_src.size(), 2 * kPage64k - (kPage64k - 70 + mem_src.size()),
+                       0x33),
+              "0x600000 suffix untouched");
+
+        // Self-aliasing: source points inside mapped view of a[1] while writing across {a[0], a[1]} into a[1].
+        fill_pages(a, 2, 0x44);
+        check(xmem_map_pages(mapped_win, 2, a) == mapped_win, "map a[0..1] for self-alias 0x600000");
+        const std::vector<uint8_t> alias_src = pattern(4096, 12);
+        std::memcpy(mapped_win + kPage64k, alias_src.data(), alias_src.size());
+        ULONG_PTR self_ids[2] = {static_cast<ULONG_PTR>(a[0]), static_cast<ULONG_PTR>(a[1])};
+        DSTORAGE_REQUEST self_r{};
+        self_r.Options.AsUINT64 = options::kDestinationPages | options::kSourceMemory;
+        self_r.DestinationPageArray = self_ids;
+        self_r.DestinationPageOffset = static_cast<UINT16>(kPage64k - 512);
+        self_r.DestinationSize = static_cast<UINT32>(alias_src.size());
+        self_r.Source = mapped_win + kPage64k;
+        self_r.SourceSize = static_cast<UINT32>(alias_src.size());
+        mq->EnqueueRequest(&self_r);
+        mq->EnqueueStatus(s, 3);
+        mq->Submit();
+        check(wait_complete(s, 3), "0x600000 self-alias copy completes");
+        check_hr(s->GetHResult(3), S_OK, "0x600000 self-alias copy succeeds");
+        check(std::memcmp(mapped_win + kPage64k - 512, alias_src.data(), alias_src.size()) == 0,
+              "0x600000 self-alias copy moves without tearing");
+        check(xmem_map_pages(mapped_win, 2, nullptr) == mapped_win, "unmap self-alias a[0..1]");
+    }
+
+    // 4. Zlib (0x200001 file & 0x600001 memory) into pre-mapped & unmapped, contiguous & cross-allocation pages + error atomicity.
+    const std::vector<uint8_t> dynamic(std::begin(kZlibDynamic), std::end(kZlibDynamic));
+    const std::vector<uint8_t> dynamic_plain = zlib_text(64);
+    const std::vector<uint8_t> plain_prefix = pattern(2 * kPage64k, 13);
+    std::vector<uint8_t> plain_big = plain_prefix;
+    plain_big.insert(plain_big.end(), dynamic_plain.begin(), dynamic_plain.end());
+    const std::vector<uint8_t> big_zlib = multi_stored_with_dynamic_tail(plain_prefix, dynamic_plain);
+    std::vector<uint8_t> bad_big_zlib = big_zlib;
+    bad_big_zlib.back() ^= 1;
+
+    std::vector<uint8_t> zfile;
+    auto zput = [&](const std::vector<uint8_t>& bytes) {
+        const uint64_t at = zfile.size();
+        zfile.insert(zfile.end(), bytes.begin(), bytes.end());
+        zfile.resize((zfile.size() + 32 + 15) & ~size_t{15}, 0);
+        return at;
+    };
+    const uint64_t off_dyn = zput(dynamic), off_bigz = zput(big_zlib), off_badz = zput(bad_big_zlib);
+    write_file(env.game / L"data" / L"zlib_pages.bin", zfile);
+    IDStorageFileX* zf = open(env, L"GAME:\\data\\zlib_pages.bin");
+    {
+        // 0x200001 dynamic Huffman crossing page boundary into pre-mapped c[0..1].
+        fill_pages(c, 2, 0x7E);
+        check(xmem_map_pages(mapped_win, 2, c) == mapped_win, "map c[0..1] for 0x200001");
+        ULONG_PTR c_ids[2] = {static_cast<ULONG_PTR>(c[0]), static_cast<ULONG_PTR>(c[1])};
+        DSTORAGE_REQUEST zr{};
+        zr.Options.AsUINT64 = options::kDestinationPages | options::kZlib;
+        zr.DestinationPageArray = c_ids;
+        zr.DestinationPageOffset = static_cast<UINT16>(kPage64k - 1000);
+        zr.DestinationSize = static_cast<UINT32>(dynamic_plain.size());
+        zr.File = zf;
+        zr.FileOffset = off_dyn;
+        zr.SourceSize = static_cast<UINT32>(dynamic.size());
+        fq->EnqueueRequest(&zr);
+        fq->EnqueueStatus(s, 4);
+
+        // 0x200001 multi-block stored stream into unmapped contiguous a[0..2].
+        fill_pages(a, 3, 0x91);
+        ULONG_PTR a_ids[3] = {static_cast<ULONG_PTR>(a[0]), static_cast<ULONG_PTR>(a[1]), static_cast<ULONG_PTR>(a[2])};
+        DSTORAGE_REQUEST zr2{};
+        zr2.Options.AsUINT64 = options::kDestinationPages | options::kZlib;
+        zr2.DestinationPageArray = a_ids;
+        zr2.DestinationPageOffset = 50;
+        zr2.DestinationSize = static_cast<UINT32>(plain_big.size());
+        zr2.File = zf;
+        zr2.FileOffset = off_bigz;
+        zr2.SourceSize = static_cast<UINT32>(big_zlib.size());
+        fq->EnqueueRequest(&zr2);
+        fq->EnqueueStatus(s, 5);
+        fq->Submit();
+        check(wait_complete(s, 5), "0x200001 file zlib requests complete");
+        check_hr(s->GetHResult(4), S_OK, "0x200001 dynamic Huffman pre-mapped cross-page succeeds");
+        check(all_byte(mapped_win, kPage64k - 1000, 0x7E), "0x200001 pre-mapped prefix untouched");
+        check(std::memcmp(mapped_win + kPage64k - 1000, dynamic_plain.data(), dynamic_plain.size()) == 0,
+              "0x200001 pre-mapped inflated bytes match");
+        check(all_byte(mapped_win + kPage64k - 1000 + dynamic_plain.size(), kPage64k + 1000 - dynamic_plain.size(), 0x7E),
+              "0x200001 pre-mapped suffix untouched");
+        check(xmem_map_pages(mapped_win, 2, nullptr) == mapped_win, "unmap c[0..1] after 0x200001");
+
+        check_hr(s->GetHResult(5), S_OK, "0x200001 multi-page unmapped contiguous succeeds");
+        const std::vector<uint8_t> got_a = read_pages(a, 3);
+        check(all_byte(got_a.data(), 50, 0x91), "0x200001 contiguous prefix untouched");
+        check(std::memcmp(got_a.data() + 50, plain_big.data(), plain_big.size()) == 0,
+              "0x200001 contiguous multi-page inflated bytes match");
+        check(all_byte(got_a.data() + 50 + plain_big.size(), 3 * kPage64k - (50 + plain_big.size()), 0x91),
+              "0x200001 contiguous suffix untouched");
+
+        // 0x200001 multi-block stored stream into unmapped cross-allocation {a[0], a[1], b[0]}.
+        const uint64_t cross[3] = {a[0], a[1], b[0]};
+        fill_pages(cross, 3, 0x62);
+        ULONG_PTR cross_ids[3] = {static_cast<ULONG_PTR>(cross[0]), static_cast<ULONG_PTR>(cross[1]),
+                                  static_cast<ULONG_PTR>(cross[2])};
+        zr2.DestinationPageArray = cross_ids;
+        fq->EnqueueRequest(&zr2);
+        fq->EnqueueStatus(s, 6);
+        fq->Submit();
+        check(wait_complete(s, 6), "0x200001 cross-allocation completes");
+        check_hr(s->GetHResult(6), S_OK, "0x200001 cross-allocation succeeds");
+        const std::vector<uint8_t> got_cross = read_pages(cross, 3);
+        check(all_byte(got_cross.data(), 50, 0x62) &&
+                  std::memcmp(got_cross.data() + 50, plain_big.data(), plain_big.size()) == 0 &&
+                  all_byte(got_cross.data() + 50 + plain_big.size(), 3 * kPage64k - (50 + plain_big.size()), 0x62),
+              "0x200001 cross-allocation inflated bytes match with surrounding bytes untouched");
+
+        // 0x600001 (memory zlib) into unmapped cross-allocation AND pre-mapped contiguous a[0..2].
+        fill_pages(cross, 3, 0x73);
+        DSTORAGE_REQUEST mzr{};
+        mzr.Options.AsUINT64 = options::kDestinationPages | options::kSourceMemory | options::kZlib;
+        mzr.DestinationPageArray = cross_ids;
+        mzr.DestinationPageOffset = 50;
+        mzr.DestinationSize = static_cast<UINT32>(plain_big.size());
+        mzr.Source = big_zlib.data();
+        mzr.SourceSize = static_cast<UINT32>(big_zlib.size());
+        mq->EnqueueRequest(&mzr);
+        mq->EnqueueStatus(s, 7);
+        mq->Submit();
+        check(wait_complete(s, 7), "0x600001 unmapped cross-allocation completes");
+        check_hr(s->GetHResult(7), S_OK, "0x600001 unmapped cross-allocation succeeds");
+        const std::vector<uint8_t> got_mz = read_pages(cross, 3);
+        check(all_byte(got_mz.data(), 50, 0x73) &&
+                  std::memcmp(got_mz.data() + 50, plain_big.data(), plain_big.size()) == 0 &&
+                  all_byte(got_mz.data() + 50 + plain_big.size(), 3 * kPage64k - (50 + plain_big.size()), 0x73),
+              "0x600001 unmapped cross-allocation inflated bytes match");
+
+        fill_pages(a, 3, 0x84);
+        check(xmem_map_pages(mapped_win, 3, a) == mapped_win, "pre-map a[0..2] for 0x600001");
+        mzr.DestinationPageArray = a_ids;
+        mq->EnqueueRequest(&mzr);
+        mq->EnqueueStatus(s, 8);
+        mq->Submit();
+        check(wait_complete(s, 8), "0x600001 pre-mapped completes");
+        check_hr(s->GetHResult(8), S_OK, "0x600001 pre-mapped succeeds");
+        check(all_byte(mapped_win, 50, 0x84) &&
+                  std::memcmp(mapped_win + 50, plain_big.data(), plain_big.size()) == 0 &&
+                  all_byte(mapped_win + 50 + plain_big.size(), 3 * kPage64k - (50 + plain_big.size()), 0x84),
+              "0x600001 pre-mapped inflated bytes match");
+        check(xmem_map_pages(mapped_win, 3, nullptr) == mapped_win, "unmap a[0..2] after 0x600001");
+
+        // Zlib parity error atomicity on 0x200001 and 0x600001.
+        fill_pages(a, 3, 0xCC);
+        zr2.DestinationPageArray = a_ids;
+        zr2.FileOffset = off_badz;
+        zr2.SourceSize = static_cast<UINT32>(bad_big_zlib.size());
+        fq->EnqueueRequest(&zr2);
+        fq->EnqueueStatus(s, 9);
+        fq->Submit();
+        check(wait_complete(s, 9), "0x200001 bad Adler-32 completes");
+        check_hr(s->GetHResult(9), E_DSTORAGE_ZLIB_PARITY_FAIL, "0x200001 bad Adler-32 reports parity failure");
+        const std::vector<uint8_t> untouched_f = read_pages(a, 3);
+        check(all_byte(untouched_f.data(), untouched_f.size(), 0xCC), "0x200001 failed inflate leaves pages untouched");
+
+        mzr.Source = bad_big_zlib.data();
+        mzr.SourceSize = static_cast<UINT32>(bad_big_zlib.size());
+        mq->EnqueueRequest(&mzr);
+        mq->EnqueueStatus(s, 10);
+        mq->Submit();
+        check(wait_complete(s, 10), "0x600001 bad Adler-32 completes");
+        check_hr(s->GetHResult(10), E_DSTORAGE_ZLIB_PARITY_FAIL, "0x600001 bad Adler-32 reports parity failure");
+        const std::vector<uint8_t> untouched_m = read_pages(a, 3);
+        check(all_byte(untouched_m.data(), untouched_m.size(), 0xCC), "0x600001 failed inflate leaves pages untouched");
+    }
+
+    // 5. Visibility before completion signal (TestFence::on_signal + StatusArray + EnqueueSetEvent).
+    {
+        fill_pages(c, 2, 0x11);
+        check(xmem_map_pages(mapped_win, 2, c) == mapped_win, "pre-map c[0..1] for visibility test");
+        ULONG_PTR c_ids[2] = {static_cast<ULONG_PTR>(c[0]), static_cast<ULONG_PTR>(c[1])};
+        DSTORAGE_REQUEST r1{};
+        r1.Options.AsUINT64 = options::kDestinationPages;
+        r1.DestinationPageArray = c_ids;
+        r1.DestinationPageOffset = static_cast<UINT16>(kPage64k - 64);
+        r1.DestinationSize = 128;
+        r1.File = b_f;
+        r1.FileOffset = 0;
+        r1.SourceSize = 128;
+        DSTORAGE_REQUEST r2{};
+        r2.Options.AsUINT64 = options::kDestinationPages | options::kZlib;
+        r2.DestinationPageArray = &c_ids[1];
+        r2.DestinationPageOffset = 512;
+        r2.DestinationSize = static_cast<UINT32>(dynamic_plain.size());
+        r2.File = zf;
+        r2.FileOffset = off_dyn;
+        r2.SourceSize = static_cast<UINT32>(dynamic.size());
+
+        TestFence fence;
+        std::atomic<bool> in_place{false};
+        fence.on_signal = [&](UINT64 v) {
+            const bool ok = v == 42 &&
+                            std::memcmp(mapped_win + kPage64k - 64, env.b.data(), 128) == 0 &&
+                            std::memcmp(mapped_win + kPage64k + 512, dynamic_plain.data(), dynamic_plain.size()) == 0;
+            in_place.store(ok);
+        };
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        fq->EnqueueRequest(&r1);
+        fq->EnqueueRequest(&r2);
+        fq->EnqueueSignal(&fence, 42);
+        fq->EnqueueStatus(s, 11);
+        fq->EnqueueSetEvent(ev);
+        fq->Submit();
+        check(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "visibility event signalled");
+        check(wait_complete(s, 11), "visibility status completes");
+        check_hr(s->GetHResult(11), S_OK, "visibility requests succeed");
+        check(fence.GetCompletedValue() == 42, "visibility fence signalled with 42");
+        check(in_place.load(), "mapped physical pages hold all direct + zlib bytes before fence Signal returns");
+        CloseHandle(ev);
+        check(xmem_map_pages(mapped_win, 2, nullptr) == mapped_win, "unmap c[0..1] after visibility test");
+    }
+
+    // 6. Error handling & edge cases.
+    {
+        uint64_t freed_page = 0;
+        uint64_t one = 1;
+        check(xmem_alloc_pages(0x280, &one, &freed_page) == TRUE && one == 1, "allocate temp page to free");
+        check(xmem_free_pages(1, &freed_page) == TRUE, "free temp page");
+
+        IDStorageStatusArrayX* es = make_status(env, 20);
+        IDStorageStatusArrayX* mes = make_status(env, 8);
+        fill_pages(a, 1, 0x3C);
+
+        const uint64_t bad_ids[] = {0, 0x1fffff0, freed_page};
+        UINT32 f_idx = 0, m_idx = 0;
+        for (const uint64_t bad_id : bad_ids) {
+            ULONG_PTR pair[2] = {static_cast<ULONG_PTR>(a[0]), static_cast<ULONG_PTR>(bad_id)};
+            DSTORAGE_REQUEST rf{};
+            rf.Options.AsUINT64 = options::kDestinationPages;
+            rf.DestinationPageArray = pair;
+            rf.DestinationPageOffset = static_cast<UINT16>(kPage64k - 16);
+            rf.DestinationSize = 32;
+            rf.File = b_f;
+            rf.SourceSize = 32;
+            fq->EnqueueRequest(&rf);
+            fq->EnqueueStatus(es, f_idx++);
+
+            DSTORAGE_REQUEST rz{};
+            rz.Options.AsUINT64 = options::kDestinationPages | options::kZlib;
+            rz.DestinationPageArray = pair;
+            rz.DestinationPageOffset = static_cast<UINT16>(kPage64k - 16);
+            rz.DestinationSize = static_cast<UINT32>(dynamic_plain.size());
+            rz.File = zf;
+            rz.FileOffset = off_dyn;
+            rz.SourceSize = static_cast<UINT32>(dynamic.size());
+            fq->EnqueueRequest(&rz);
+            fq->EnqueueStatus(es, f_idx++);
+
+            DSTORAGE_REQUEST rm{};
+            rm.Options.AsUINT64 = options::kDestinationPages | options::kSourceMemory;
+            rm.DestinationPageArray = pair;
+            rm.DestinationPageOffset = static_cast<UINT16>(kPage64k - 16);
+            rm.DestinationSize = 32;
+            rm.Source = dynamic.data();
+            rm.SourceSize = 32;
+            mq->EnqueueRequest(&rm);
+            mq->EnqueueStatus(mes, m_idx++);
+        }
+
+        // Null DestinationPageArray (size 64 and size 0).
+        DSTORAGE_REQUEST r_null64{};
+        r_null64.Options.AsUINT64 = options::kDestinationPages;
+        r_null64.DestinationSize = 64;
+        r_null64.File = b_f;
+        r_null64.SourceSize = 64;
+        fq->EnqueueRequest(&r_null64);
+        fq->EnqueueStatus(es, f_idx++);
+
+        DSTORAGE_REQUEST r_null0 = r_null64;
+        r_null0.DestinationSize = 0;
+        r_null0.SourceSize = 0;
+        fq->EnqueueRequest(&r_null0);
+        fq->EnqueueStatus(es, f_idx++);
+
+        // Unreadable DestinationPageArray (MEM_RESERVE).
+        void* reserved = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+        DSTORAGE_REQUEST r_res = r_null64;
+        r_res.DestinationPageArray = static_cast<PULONG_PTR>(reserved);
+        fq->EnqueueRequest(&r_res);
+        fq->EnqueueStatus(es, f_idx++);
+
+        // Truncated DestinationPageArray: 2 system pages reserved, only page 0 committed with a[0] at the very end.
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        auto* const trunc_base =
+            static_cast<uint8_t*>(VirtualAlloc(nullptr, si.dwPageSize * 2, MEM_RESERVE, PAGE_READWRITE));
+        check(trunc_base != nullptr, "reserve 2 system pages for truncated DestinationPageArray");
+        void* const trunc_p0 = VirtualAlloc(trunc_base, si.dwPageSize, MEM_COMMIT, PAGE_READWRITE);
+        check(trunc_p0 == trunc_base, "commit first system page for truncated DestinationPageArray");
+        auto* const trunc_arr = reinterpret_cast<ULONG_PTR*>(trunc_base + si.dwPageSize - sizeof(ULONG_PTR));
+        trunc_arr[0] = static_cast<ULONG_PTR>(a[0]);
+        DSTORAGE_REQUEST r_trunc{};
+        r_trunc.Options.AsUINT64 = options::kDestinationPages;
+        r_trunc.DestinationPageArray = trunc_arr;
+        r_trunc.DestinationPageOffset = static_cast<UINT16>(kPage64k - 16);
+        r_trunc.DestinationSize = 32;
+        r_trunc.File = b_f;
+        r_trunc.SourceSize = 32;
+        fq->EnqueueRequest(&r_trunc);
+        fq->EnqueueStatus(es, f_idx++);
+
+        // Past-EOF (0x200000).
+        ULONG_PTR a0_id = static_cast<ULONG_PTR>(a[0]);
+        DSTORAGE_REQUEST r_eof{};
+        r_eof.Options.AsUINT64 = options::kDestinationPages;
+        r_eof.DestinationPageArray = &a0_id;
+        r_eof.DestinationSize = 64;
+        r_eof.File = b_f;
+        r_eof.FileOffset = env.b.size() - 16;
+        r_eof.SourceSize = 64;
+        fq->EnqueueRequest(&r_eof);
+        fq->EnqueueStatus(es, f_idx++);
+
+        // Zero-size (0x200000) with valid DestinationPageArray.
+        DSTORAGE_REQUEST r_zero{};
+        r_zero.Options.AsUINT64 = options::kDestinationPages;
+        r_zero.DestinationPageArray = &a0_id;
+        r_zero.File = b_f;
+        fq->EnqueueRequest(&r_zero);
+        fq->EnqueueStatus(es, f_idx++);
+
+        // SourceIsPhysicalPages (0xC00000 and 0xE00000 on memory queue, plus 0x800000 on file queue) -> E_NOTIMPL.
+        DSTORAGE_REQUEST r_sp_f{};
+        r_sp_f.Options.AsUINT64 = options::kSourcePages;
+        r_sp_f.Destination = mapped_win;
+        r_sp_f.DestinationSize = 64;
+        r_sp_f.SourceSize = 64;
+        fq->EnqueueRequest(&r_sp_f);
+        fq->EnqueueStatus(es, f_idx++);
+
+        DSTORAGE_REQUEST r_sp1{};
+        r_sp1.Options.AsUINT64 = options::kSourcePages | options::kSourceMemory;
+        r_sp1.Destination = mapped_win;
+        r_sp1.DestinationSize = 64;
+        r_sp1.SourcePageArray = &a0_id;
+        r_sp1.SourceSize = 64;
+        mq->EnqueueRequest(&r_sp1);
+        mq->EnqueueStatus(mes, m_idx++);
+
+        DSTORAGE_REQUEST r_sp2 = r_sp1;
+        r_sp2.Options.AsUINT64 = options::kSourcePages | options::kSourceMemory | options::kDestinationPages;
+        r_sp2.DestinationPageArray = &a0_id;
+        mq->EnqueueRequest(&r_sp2);
+        mq->EnqueueStatus(mes, m_idx++);
+
+        fq->Submit();
+        mq->Submit();
+        check(wait_complete(es, f_idx - 1), "physical-page file error cases complete");
+        check(wait_complete(mes, m_idx - 1), "physical-page memory error cases complete");
+
+        for (UINT32 i = 0; i < 3; ++i) {
+            check_hr(es->GetHResult(i * 2), E_INVALIDARG, "0x200000 invalid/0/freed page ID returns E_INVALIDARG");
+            check_hr(es->GetHResult(i * 2 + 1), E_INVALIDARG, "0x200001 invalid/0/freed page ID returns E_INVALIDARG");
+            check_hr(mes->GetHResult(i), E_INVALIDARG, "0x600000 invalid/0/freed page ID returns E_INVALIDARG");
+        }
+        check_hr(es->GetHResult(6), E_INVALIDARG, "0x200000 null DestinationPageArray (size 64)");
+        check_hr(es->GetHResult(7), E_INVALIDARG, "0x200000 null DestinationPageArray (size 0)");
+        check_hr(es->GetHResult(8), E_DSTORAGE_ACCESS_VIOLATION, "0x200000 unreadable DestinationPageArray");
+        check_hr(es->GetHResult(9), E_DSTORAGE_ACCESS_VIOLATION, "0x200000 truncated DestinationPageArray");
+        check_hr(es->GetHResult(10), E_DSTORAGE_END_OF_FILE, "0x200000 past EOF");
+        check_hr(es->GetHResult(11), S_OK, "0x200000 zero-size with valid DestinationPageArray");
+        check_hr(es->GetHResult(12), E_NOTIMPL, "SourceIsPhysicalPages (0x800000) returns E_NOTIMPL");
+        check_hr(mes->GetHResult(3), E_NOTIMPL, "SourceIsPhysicalPages | SourceMemory (0xC00000) returns E_NOTIMPL");
+        check_hr(mes->GetHResult(4), E_NOTIMPL,
+                 "SourceIsPhysicalPages | SourceMemory | DestinationIsPhysicalPages (0xE00000) returns E_NOTIMPL");
+
+        const std::vector<uint8_t> a0_after = read_pages(a, 1);
+        check(all_byte(a0_after.data(), a0_after.size(), 0x3C), "failed physical-page requests leave a[0] untouched");
+
+        VirtualFree(trunc_base, 0, MEM_RELEASE);
+        VirtualFree(reserved, 0, MEM_RELEASE);
+        es->Release();
+        mes->Release();
+    }
+
+    // 7. > 32 MiB (kMax4kPageDestinationSize) file 0x200000 succeeds; memory 0x600000 returns E_DSTORAGE_REQUEST_TOO_LARGE.
+    {
+        constexpr uint32_t kOver32 = (32u << 20) + 4096;
+        constexpr uint64_t kPages513 = 513;
+        const std::vector<uint8_t> over_data = pattern(kOver32, 99);
+        write_file(env.game / L"data" / L"over32.bin", over_data);
+        IDStorageFileX* of = open(env, L"GAME:\\data\\over32.bin");
+
+        std::vector<uint64_t> p513(kPages513);
+        uint64_t count513 = kPages513;
+        check(xmem_alloc_pages(0x280, &count513, p513.data()) == TRUE && count513 == kPages513,
+              "allocate 513 physical pages for > 32 MiB test");
+        auto* const big_win = static_cast<uint8_t*>(
+            xmem_valloc(nullptr, kPages513 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE));
+        check(big_win != nullptr, "reserve 513-page window");
+        if (big_win) {
+            check(xmem_map_pages(big_win, kPages513, p513.data()) == big_win, "map 513 pages to fill 0x77");
+            std::memset(big_win, 0x77, static_cast<size_t>(kPages513 * kPage64k));
+            check(xmem_map_pages(big_win, kPages513, nullptr) == big_win, "unmap 513 pages before 0x200000");
+
+            std::vector<ULONG_PTR> ids513(kPages513);
+            for (uint64_t i = 0; i < kPages513; ++i) ids513[i] = static_cast<ULONG_PTR>(p513[i]);
+            DSTORAGE_REQUEST r_over{};
+            r_over.Options.AsUINT64 = options::kDestinationPages;
+            r_over.DestinationPageArray = ids513.data();
+            r_over.DestinationPageOffset = 4096;
+            r_over.DestinationSize = kOver32;
+            r_over.File = of;
+            r_over.SourceSize = kOver32;
+            fq->EnqueueRequest(&r_over);
+            fq->EnqueueStatus(s, 12);
+            fq->Submit();
+            check(wait_complete(s, 12, 30000), "> 32 MiB 0x200000 request completes");
+            check_hr(s->GetHResult(12), S_OK, "> 32 MiB 0x200000 file read succeeds");
+            check(xmem_map_pages(big_win, kPages513, p513.data()) == big_win, "map 513 pages to verify");
+            check(all_byte(big_win, 4096, 0x77), "> 32 MiB prefix untouched");
+            check(std::memcmp(big_win + 4096, over_data.data(), kOver32) == 0, "> 32 MiB payload matches every byte");
+            check(all_byte(big_win + 4096 + kOver32, kPages513 * kPage64k - (4096 + kOver32), 0x77),
+                  "> 32 MiB tail untouched");
+            check(xmem_map_pages(big_win, kPages513, nullptr) == big_win, "unmap 513 pages");
+
+            // > 32 MiB memory source with DestinationIsPhysicalPages is still refused (unpaged source).
+            DSTORAGE_REQUEST r_mover{};
+            r_mover.Options.AsUINT64 = options::kDestinationPages | options::kSourceMemory;
+            r_mover.DestinationPageArray = ids513.data();
+            r_mover.DestinationSize = kOver32;
+            r_mover.Source = over_data.data();
+            r_mover.SourceSize = kOver32;
+            mq->EnqueueRequest(&r_mover);
+            mq->EnqueueStatus(s, 13);
+            mq->Submit();
+            check(wait_complete(s, 13), "> 32 MiB 0x600000 completes");
+            check_hr(s->GetHResult(13), E_DSTORAGE_REQUEST_TOO_LARGE,
+                     "> 32 MiB 0x600000 unpaged memory source returns E_DSTORAGE_REQUEST_TOO_LARGE");
+        }
+        check(xmem_free_pages(kPages513, p513.data()) == TRUE, "free 513 physical pages");
+        of->Release();
+    }
+
+    s->Release();
+    fq->Release();
+    mq->Release();
+    zf->Release();
+    big_f->Release();
+    b_f->Release();
+    check(xmem_free_pages(3, a) == TRUE, "free physical pages a");
+    check(xmem_free_pages(2, b) == TRUE, "free physical pages b");
+    check(xmem_free_pages(2, c) == TRUE, "free physical pages c");
+}
+
 }  // namespace
 
 int main() {
@@ -1253,6 +1880,8 @@ int main() {
     test_stats_timing(env);
     test_stats(env);
     test_zlib(env);  // after test_stats, whose request totals it would change
+    test_overlapping_file_destinations(env);
+    test_physical_pages(env);
 
     fs::remove_all(env.root, ec);
     std::printf("dstorage: %d checks, %d failures\n", g_checks, g_failures);

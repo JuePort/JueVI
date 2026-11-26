@@ -26,9 +26,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -976,7 +978,8 @@ public:
         // with resources_ by set_resource_locked and remove_resource.
         // A range that runs past its buffer is cut at the buffer's end (`size` is updated): D3D12 reads past a view's
         // buffer as out of bounds, which is no reason to drop the submission.
-        replay_.buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
+        auto buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset,
+                                bool input) {
             BufferVaIndex<ResourceId>::Hit hit{};
             if (buffer_vas_.find(va, hit, size)) {  // prefers an aliasing buffer that holds all of it
                 const ResourceBinding* b = resolve(hit.id);
@@ -986,8 +989,14 @@ public:
                 size = std::min<std::uint64_t>(size, b->size - (va - b->va));
                 return true;
             }
-            if (title_buffer_fallback_) return title_buffer_fallback_(va, size, buffer, offset);
+            if (title_buffer_fallback_) return title_buffer_fallback_(va, size, buffer, offset, input);
             return false;
+        };
+        replay_.buffer_at = [buffer_at](auto va, auto& size, auto& buffer, auto& offset) {
+            return buffer_at(va, size, buffer, offset, false);
+        };
+        replay_.input_buffer_at = [buffer_at](auto va, auto& size, auto& buffer, auto& offset) {
+            return buffer_at(va, size, buffer, offset, true);
         };
         // Host reads of small CPU-written inputs. Unlike buffer_at, the whole range must be in one CPU-writable
         // mapping: a partial read would see bytes the application has not written through the D3D12 API. The
@@ -1399,9 +1408,17 @@ public:
     // `before` is called at the start of every submission of command lists (a held batch: when it is released),
     // before any lock here is taken: the device re-copies its slot-133 shadow buffers from the title's pages there.
     // Set once, before the first queue exists.
-    void set_before_execute(std::function<void()> before) { before_execute_ = std::move(before); }
+    struct SubmitPrefix {
+        CommandList list;
+        std::function<void(bool)> finish;
+        bool submitted = false;
+        ~SubmitPrefix() { if (finish) finish(submitted); }
+    };
+    void set_before_execute(std::function<bool(std::span<const CommandList* const>, SubmitPrefix&)> before) {
+        before_execute_ = std::move(before);
+    }
     void set_title_buffer_fallback(
-        std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> fn) {
+        std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&, bool)> fn) {
         title_buffer_fallback_ = std::move(fn);
     }
 
@@ -1709,8 +1726,8 @@ private:
     std::map<std::tuple<VkFormat, std::uint32_t, VkImageLayout, VkImageLayout, VkResolveModeFlagBits>, VkRenderPass>
         resolve_passes_;
     std::map<std::tuple<VkImage, VkImage, VkImageView, VkImageView, VkRenderPass>, VkFramebuffer> resolve_framebuffers_;
-    std::function<void()> before_execute_;
-    std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> title_buffer_fallback_;
+    std::function<bool(std::span<const CommandList* const>, SubmitPrefix&)> before_execute_;
+    std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&, bool)> title_buffer_fallback_;
     std::function<bool(VkCommandBuffer)> bindless_prepare_;
     std::function<VkDescriptorSet()> bindless_current_;
     bool bindless_upload_pending_ = false;  // tracker_mutex_
@@ -2198,8 +2215,23 @@ private:
     }
 
     ReplayResult execute_now(std::span<const CommandList* const> lists) {
+        using Clock = std::chrono::steady_clock;
+        static const bool profile = std::getenv("LEONIDA_VIDEO_PROFILE") != nullptr;
+        const bool measure = profile && kind_ == QueueKind::direct;
+        const auto start = measure ? Clock::now() : Clock::time_point{};
         if (context_.is_device_lost() || !wait_for_room()) return ReplayResult::unsupported;
-        if (context_.before_execute_) context_.before_execute_();
+        const auto ready = measure ? Clock::now() : Clock::time_point{};
+        VulkanContext::SubmitPrefix prefix;
+        std::vector<const CommandList*> with_prefix;
+        if (context_.before_execute_ && !context_.before_execute_(lists, prefix)) return ReplayResult::unsupported;
+        if (!prefix.list.commands().empty()) {
+            if (!prefix.list.close()) return ReplayResult::unsupported;
+            with_prefix.reserve(lists.size() + 1);
+            with_prefix.push_back(&prefix.list);
+            with_prefix.insert(with_prefix.end(), lists.begin(), lists.end());
+            lists = with_prefix;
+        }
+        const auto input = measure ? Clock::now() : Clock::time_point{};
         if (kind_ != QueueKind::direct)
             for (const auto* list : lists)
                 for (const auto& command : list->commands())
@@ -2485,7 +2517,9 @@ private:
         }
         replay.bindless_set = context_.bindless_current_ ? context_.bindless_current_() : VK_NULL_HANDLE;
         const bool bindless_uploaded = std::exchange(context_.bindless_upload_pending_, false);
+        const auto prepared_at = measure ? Clock::now() : Clock::time_point{};
         auto next_tracker = context_.tracker_;
+        const auto copied = measure ? Clock::now() : Clock::time_point{};
         // Bindless images that may already be visible to shaders are initialized on a submission that runs shaders.
         // initialize() zeroes committed storage images and only transitions sparse images.
         bool runs_shaders = false;
@@ -2574,6 +2608,7 @@ private:
             }
         }
         const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
+        const auto recorded = measure ? Clock::now() : Clock::time_point{};
         resource_lock.unlock();  // release resource_mutex_ before vkQueueSubmit while keeping tracker_lock held
         const bool wait_previous = ordered_timestamps && submitted_;
         if (wait_previous) {
@@ -2627,6 +2662,20 @@ private:
         // the queue (it keeps a single upload obligation).
         if (bindless_commit) bindless_commit(submitted);
         tracker_lock.unlock();
+        prefix.submitted = submitted;
+        if (measure && submitted) {
+            const std::array times{start, ready, input, prepared_at, copied, recorded, Clock::now()};
+            for (std::size_t i = 0; i < execute_ms_.size(); ++i)
+                execute_ms_[i] += std::chrono::duration<double, std::milli>(times[i + 1] - times[i]).count();
+            if (++execute_samples_ % 120 == 0) {
+                std::fprintf(stderr,
+                    "[rt] profile: queue=%p batches=%llu ms/batch wait=%.3f input=%.3f prepare=%.3f layouts=%.3f record=%.3f submit=%.3f\n",
+                    reinterpret_cast<void*>(queue_), static_cast<unsigned long long>(execute_samples_),
+                    execute_ms_[0] / 120, execute_ms_[1] / 120, execute_ms_[2] / 120,
+                    execute_ms_[3] / 120, execute_ms_[4] / 120, execute_ms_[5] / 120);
+                execute_ms_.fill(0);
+            }
+        }
         return submitted ? ReplayResult::success : ReplayResult::unsupported;
     }
 
@@ -3184,6 +3233,8 @@ private:
     // execute's working storage. Per queue like buffers_: one execute at a time on a queue, as acquire() and
     // submit() already assume; other queues prepare concurrently with their own.
     std::vector<PreparedList> prepared_;
+    std::array<double, 6> execute_ms_{};
+    std::uint64_t execute_samples_ = 0;
     std::uint32_t open_labels_ = 0;  // queue labels begun and not ended
     bool ok_ = false;
     // Wait-before-Signal. state_mutex_ is outermost (before resource_mutex_ -> tracker_mutex_ -> submit_mutex_) and

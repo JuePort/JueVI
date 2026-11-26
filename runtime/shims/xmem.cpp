@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "shims.h"
+#include "xmem.h"
 #include "startup_trace.h"
 #include "../src/title_va_alias.h"
 #include "../src/title_page_watch.h"
@@ -269,7 +270,7 @@ struct PhysicalPage {
     uint64_t offset;
 };
 
-constexpr uint64_t kPhysicalPageSize = 0x10000;
+using rt::xmem::kPhysicalPageSize;
 // Page numbers are 4 KiB frame numbers of 64 KiB pages: the measured title stores them packed and assumes each is a
 // non-zero multiple of 16 below 2^25, with 0 for an entry it unmaps. So a page number is slot * 16 with slot in
 // [1, 2^21), and freed slots are reused so a long run never runs out.
@@ -818,6 +819,116 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
 }
 
 }  // namespace
+
+namespace rt::xmem {
+
+HRESULT access_physical_pages(const uint64_t* page_ids, size_t page_count, uint16_t page_offset, size_t size,
+                              PhysicalChunkFn fn, void* ctx) {
+    if (!fn) return E_INVALIDARG;
+    if (size == 0) return S_OK;
+    if (!page_ids) return E_INVALIDARG;
+    if (size > (std::numeric_limits<uint64_t>::max)() - page_offset) return E_INVALIDARG;
+
+    const uint64_t total_end = static_cast<uint64_t>(page_offset) + size;
+    const uint64_t needed_u64 = (total_end - 1) / kPhysicalPageSize + 1;
+    if (page_count < needed_u64) return E_INVALIDARG;
+    const size_t needed = static_cast<size_t>(needed_u64);
+
+    struct Run {
+        std::shared_ptr<Section> section;
+        uint64_t offset;
+        uint64_t pages;
+    };
+    std::vector<Run> runs;
+    {
+        const std::lock_guard lock(g_phys_mutex);
+        for (size_t i = 0; i < needed; ++i) {
+            const auto it = g_pages.find(page_ids[i]);
+            if (it == g_pages.end()) return E_INVALIDARG;
+            if (!runs.empty() && runs.back().section == it->second.section &&
+                runs.back().offset + runs.back().pages * kPhysicalPageSize == it->second.offset &&
+                runs.back().pages < kMaxViewPages) {
+                ++runs.back().pages;
+            } else {
+                runs.push_back(Run{it->second.section, it->second.offset, 1});
+            }
+        }
+    }
+
+    struct WrittenSpan {
+        std::shared_ptr<Section> section;
+        uint64_t offset;
+        size_t bytes;
+    };
+    std::vector<WrittenSpan> written;
+    written.reserve(runs.size());
+
+    HRESULT hr = S_OK;
+    uint64_t within = page_offset;
+    size_t done = 0;
+    for (const Run& run : runs) {
+        const SIZE_T map_bytes = static_cast<SIZE_T>(run.pages * kPhysicalPageSize);
+        void* const view = MapViewOfFile(run.section->handle, FILE_MAP_WRITE, static_cast<DWORD>(run.offset >> 32),
+                                         static_cast<DWORD>(run.offset), map_bytes);
+        if (!view) {
+            const DWORD err = GetLastError();
+            hr = err ? HRESULT_FROM_WIN32(err) : E_OUTOFMEMORY;
+            break;
+        }
+        const uint64_t avail = run.pages * kPhysicalPageSize - within;
+        const size_t chunk = static_cast<size_t>((std::min)(avail, static_cast<uint64_t>(size - done)));
+        written.push_back(WrittenSpan{run.section, run.offset + within, chunk});
+        hr = fn(ctx, static_cast<uint8_t*>(view) + within, chunk, done);
+        UnmapViewOfFile(view);
+        if (FAILED(hr)) break;
+        done += chunk;
+        within = 0;
+    }
+
+    if (!written.empty()) {
+        std::vector<std::pair<uintptr_t, uintptr_t>> reopen_ranges;
+        {
+            const std::lock_guard lock(g_phys_mutex);
+            if (!g_views.empty()) {
+                for (const WrittenSpan& span : written) {
+                    const uint64_t span_begin = span.offset;
+                    const uint64_t span_end = span.offset + span.bytes;
+                    for (const auto& [view_va, view] : g_views) {
+                        if (view.section != span.section) continue;
+                        const uint64_t view_begin = view.offset;
+                        const uint64_t view_end = view.offset + view.count * kPhysicalPageSize;
+                        const uint64_t ov_begin = (std::max)(span_begin, view_begin);
+                        const uint64_t ov_end = (std::min)(span_end, view_end);
+                        if (ov_begin < ov_end) {
+                            const uintptr_t va_begin = view_va + static_cast<uintptr_t>(ov_begin - view_begin);
+                            const uintptr_t va_end = view_va + static_cast<uintptr_t>(ov_end - view_begin);
+                            reopen_ranges.emplace_back(va_begin, va_end);
+                        }
+                    }
+                }
+            }
+        }
+        if (!reopen_ranges.empty()) {
+            std::sort(reopen_ranges.begin(), reopen_ranges.end());
+            uintptr_t cur_begin = reopen_ranges[0].first;
+            uintptr_t cur_end = reopen_ranges[0].second;
+            for (size_t i = 1; i < reopen_ranges.size(); ++i) {
+                if (reopen_ranges[i].first <= cur_end) {
+                    cur_end = (std::max)(cur_end, reopen_ranges[i].second);
+                } else {
+                    leonida::kernel_writes::reopen(reinterpret_cast<const void*>(cur_begin), cur_end - cur_begin);
+                    cur_begin = reopen_ranges[i].first;
+                    cur_end = reopen_ranges[i].second;
+                }
+            }
+            leonida::kernel_writes::reopen(reinterpret_cast<const void*>(cur_begin), cur_end - cur_begin);
+        }
+    }
+
+    return hr;
+}
+
+}  // namespace rt::xmem
 
 #define TITLE_VIRTUAL_ALLOC(dll) {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)}
 

@@ -81,8 +81,11 @@ The first boot with the executable settles most of this: the dry-run report show
   holds `capacity - 1` entries; `Query` reports the empty slots and the entries left before the automatic submit,
   which happens when the entries enqueued since the last submit reach half the capacity (unless
   `DSTORAGE_QUEUE_OPTIONS::AutoSubmitDisabled`). An enqueue into a full queue waits for space, as the reference
-  says; with auto-submit disabled only a `Submit` from another thread frees it. One worker thread per queue runs
-  the submitted entries in order, so every notification follows all the entries before it.
+  says; with auto-submit disabled only a `Submit` from another thread frees it. One worker thread per queue writes
+  request results in order, so every notification follows all the entries before it. Consecutive, uncompressed file
+  reads can run concurrently into staging before those writes. The pool is shared across queues and has up to 12
+  workers. A batch holds up to 4 MiB of staging, and an individual read over 2 MiB uses the serial path.
+  `LEONIDA_DSTORAGE_READERS=1` runs the serial path for comparison.
 - **Requests**: copied at enqueue. A file request reads `SourceSize` bytes at `FileOffset` into `Destination`; a
   memory request copies `Source` to `Destination` (`memmove`, so an overlapping pair is safe); a zlib request
   inflates those `SourceSize` bytes into `Destination` (below). Checked in this order when the worker reaches the
@@ -93,29 +96,32 @@ The first boot with the executable settles most of this: the dry-run report show
   3. reserved option bits (`E_DSTORAGE_RESERVED_FIELDS`), then the source type against the queue's
      (`E_DSTORAGE_INVALID_SOURCE_TYPE`);
   4. BCPack mode above 7, swizzle mode above 4 (`_INVALID_BCPACK_MODE`, `_INVALID_SWIZZLE_MODE`), then BCPack or
-     swizzle, with or without zlib, then physical pages (`E_NOTIMPL`, logged once: later PRs);
+     swizzle, with or without zlib, then `SourceIsPhysicalPages` (`E_NOTIMPL`, logged once: later PRs);
   5. an `IntermediateSize` (`_INVALID_INTERMEDIATE_SIZE`: it is the size between the inflate and the BCPack decode,
      so only a zlib + BCPack request has one), a `DestinationSize` other than `SourceSize` without zlib, or not
      larger than `SourceSize` with it (`_INVALID_DESTINATION_SIZE`: the rule `dstorageerr.h` gives for that code,
-     and what `DSTORAGE_REQUEST` says of `DestinationSize`), more than 1 GiB in total, then a buffer over 32 MiB
-     (`_REQUEST_TOO_LARGE` for both: `DSTORAGE_REQUEST` allows a buffer over 32 MiB only with 64 KiB or 2 MiB pages,
-     which are not implemented yet; the source is never larger than the destination here, so the destination's
-     limit covers it), then a zlib file request whose `FileOffset` is not 16-byte aligned (`_INVALID_FILE_OFFSET`,
-     as `DSTORAGE_REQUEST` requires);
-  6. a null destination, a null source (memory) or a null file (`E_INVALIDARG`), a closed file (`_FILE_NOT_OPEN`);
+     and what `DSTORAGE_REQUEST` says of `DestinationSize`), more than 1 GiB in total, then a non-physical-page
+     destination or a memory source over 32 MiB (`_REQUEST_TOO_LARGE`: `DSTORAGE_REQUEST` allows a buffer over 32 MiB
+     only with 64 KiB or 2 MiB pages, and `DestinationIsPhysicalPages` allows up to 1 GiB total), then a zlib file
+     request whose `FileOffset` is not 16-byte aligned (`_INVALID_FILE_OFFSET`, as `DSTORAGE_REQUEST` requires);
+  6. a null destination (or null `DestinationPageArray` when `DestinationIsPhysicalPages` is set), a null source
+     (memory) or a null file (`E_INVALIDARG`), a closed file (`_FILE_NOT_OPEN`);
   7. a zero size: a success that touches no memory (an assumption: the reference does not say);
-  8. a range past the end of the file (`E_DSTORAGE_END_OF_FILE`), then a destination or source the process cannot
-     access (`E_DSTORAGE_ACCESS_VIOLATION`; the worker survives it). This needs asynchronous exceptions under
-     clang-cl, so `runtime/CMakeLists.txt` builds `dstorage.cpp` with `/EHa` there; MSVC always catches it.
+  8. a range past the end of the file (`E_DSTORAGE_END_OF_FILE`), then a destination, `DestinationPageArray`, or source
+     the process cannot access (`E_DSTORAGE_ACCESS_VIOLATION`; the worker survives it), or an unknown/zero/freed page
+     number in `DestinationPageArray` (`E_INVALIDARG`, validated upfront before any page write). This needs
+     asynchronous exceptions under clang-cl, so `runtime/CMakeLists.txt` builds `dstorage.cpp` with `/EHa` there;
+     MSVC always catches it.
 
   Step 7 does not apply to a zlib request (its `DestinationSize` is never 0 after step 5); its stream fails as
   described next.
 - **zlib** (`ZlibDecompress` alone): the source, `SourceSize` bytes of the file or of memory, is read into a staging
   buffer and inflated there by the runtime's RFC 1950 inflater (`leonida::zlib_inflate` in
   `runtime/src/shader_library.h`, the one the shader library uses for XBCH blobs). The result is copied to
-  `Destination` only when it is exactly `DestinationSize` bytes, so a stream that fails leaves the destination as it
-  was, and a memory source inside its own destination (in-place loading) inflates correctly. Both buffers are at
-  most 32 MiB (step 5). Step 5 also means a stream of stored blocks only, which is larger than what it holds, is
+  `Destination` (or resolved `DestinationPageArray` physical pages starting at `DestinationPageOffset`) only when it is
+  exactly `DestinationSize` bytes, so a stream that fails leaves the destination as it was, and a memory source inside
+  its own destination (in-place loading) inflates correctly. Non-physical-page destinations and memory sources are at
+  most 32 MiB (step 5); `DestinationIsPhysicalPages` allows up to 1 GiB. Step 5 also means a stream of stored blocks only, which is larger than what it holds, is
   refused with `_INVALID_DESTINATION_SIZE` before it is read, as the documented rule implies. The stream is a zlib
   stream: the two header bytes, the deflate blocks (stored, fixed and
   dynamic Huffman), the Adler-32 of the result. Bytes after the Adler-32 are not read, so a `SourceSize` rounded up
@@ -152,6 +158,12 @@ The first boot with the executable settles most of this: the dry-run report show
   worker; later enqueues are dropped and recorded as `E_DSTORAGE_QUEUE_CLOSED`. The last `Release` closes the same
   way, so a queue released with requests in flight finishes them first.
 
+- **Physical-page destinations (`DestinationIsPhysicalPages`)**: supported for direct file reads (`0x200000`,
+  parallel read-ahead and serial), zlib file/memory decompression (`0x200001`, `0x600001`), and direct memory copies
+  (`0x600000`). `DestinationPageArray` and `DestinationPageOffset` resolve against `xmem.cpp`'s 64 KiB backing via
+  `rt::xmem::access_physical_pages` (upfront page-ID validation, coalesced section views unmapped before completion,
+  and `leonida::kernel_writes::reopen` on overlapping mapped title views for `ShadowPages`).
+
 ## Not done yet (later PRs)
 
 - **BCPack** (`BcpackMode`; `tools/bcpack.py` is the reference decoder), then **swizzle** (`SwizzleMode`). The
@@ -159,14 +171,11 @@ The first boot with the executable settles most of this: the dry-run report show
   (the inflate's output, the BCPack decoder's input), and `FileOffset` must be 16-byte aligned. Each becomes a stage
   after `inflate_request`'s inflate and before its destination write, so the request checks above stay where they
   are.
-- **Physical pages** (`SourceIsPhysicalPages`, `DestinationIsPhysicalPages`): arrays of 64 KiB page numbers from
-  `XMemAllocatePhysicalPages`; needs the `xmem` shim to translate a page number to the address it mapped.
+- **Physical-page sources** (`SourceIsPhysicalPages`): arrays of 64 KiB page numbers from
+  `XMemAllocatePhysicalPages`; still fails with `E_NOTIMPL`.
 - **GPU memory**: the console API has no GPU destinations of its own (memory is unified, so a destination is an
-  address). An address inside memory the Vulkan layer backs will need its write routed to that memory. The destination
-  is written in two places, both in `execute_request` (`read_file_range` for a file source, `guarded_move` for a
-  memory source), so that change stays inside the request path.
-- **Parallel reads**: the worker reads one request at a time. Overlapped reads with in-order retirement of
-  notifications would keep the order guarantee.
+  address). An address inside memory the Vulkan layer backs will need its write routed to that memory. Reads with
+  staging copy to the destination at retirement, like a memory read. The serial file path reads into the destination.
 
 ## Tests
 

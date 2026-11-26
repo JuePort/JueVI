@@ -23,6 +23,12 @@ int main() {
     EXPECT(a.shader_va(title) == arena);
     EXPECT(a.shader_va(title + 0x123) == arena + 0x123);
     EXPECT(a.shader_va(title + size - 1) == arena + size - 1);
+    // A vertex or index view can start inside an alias and extend beyond it.
+    EXPECT(a.shader_va(title + size - 8, 8) == arena + size - 8);
+    EXPECT(a.add(title + size, size, arena + 2 * size));
+    EXPECT(a.shader_va(title + size - 8, 9) == title + size - 8);
+    a.remove(title + size, arena + 2 * size);
+    EXPECT(a.shader_va(title, UINT64_MAX) == title);
     // Negative controls: one byte before, the end itself, and an arena VA are untouched.
     EXPECT(a.shader_va(title - 1) == title - 1);
     EXPECT(a.shader_va(title + size) == title + size);

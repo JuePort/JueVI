@@ -173,6 +173,9 @@ void set_default_descriptor_heap_allocator(DescriptorHeapBackingAlloc alloc, Des
 // Translates a CPU descriptor handle from a title-backed descriptor heap to the underlying PC/Vulkan heap handle.
 // Returns `handle` unchanged when it does not fall inside any active custom-backed heap.
 D3D12_CPU_DESCRIPTOR_HANDLE translate_cpu_descriptor_handle(const void* device, D3D12_CPU_DESCRIPTOR_HANDLE handle);
+// Registers a dirty-page shadow tracker for a mirrored shader-visible custom-backed descriptor heap.
+using DescriptorHeapMirrorHook = void (*)(const void* custom_src, void* real_dst, std::size_t byte_size);
+void set_descriptor_heap_mirror_hook(DescriptorHeapMirrorHook hook);
 
 // Number of PC vtable slots the proxy forwards (detected from the interfaces the PC device supports).
 unsigned device_proxy_slot_count(const void* device);

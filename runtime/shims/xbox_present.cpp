@@ -2,11 +2,29 @@
 
 #include "../src/vulkan_present.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
+
+static std::mutex g_diag_rt_mu;
+static std::vector<std::pair<std::uint64_t, ID3D12Resource*>> g_diag_4k_rts;
+static std::atomic<bool> g_diag_video_uploaded{false};
+
+extern "C" void leonida_diag_note_video_upload() {
+    g_diag_video_uploaded.store(true, std::memory_order_relaxed);
+}
+
+extern "C" void leonida_diag_note_4k_rt(std::uint64_t id, void* res) {
+    std::lock_guard lock(g_diag_rt_mu);
+    for (const auto& kv : g_diag_4k_rts)
+        if (kv.first == id) return;
+    if (g_diag_4k_rts.size() < 16) g_diag_4k_rts.push_back({id, static_cast<ID3D12Resource*>(res)});
+}
 
 namespace rt::d3d12 {
 
@@ -134,8 +152,9 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
         ID3D12Resource* r0 = (planes[0].ResourceCount > 0 && planes[0].ppResources) ? planes[0].ppResources[0] : nullptr;
         D3D12_RESOURCE_DESC rd{};
         if (r0) rd = r0->GetDesc();
-        std::fprintf(stderr, "[rt] diag: PresentX_in #%llu res=%p (%llux%u fmt=%u) cs=%u compose=%d\n",
+        std::fprintf(stderr, "[rt] diag: PresentX_in #%llu res=%p id=%llu (%llux%u fmt=%u) cs=%u planes=%d\n",
                      static_cast<unsigned long long>(presents_ + 1), static_cast<void*>(r0),
+                     static_cast<unsigned long long>(r0 ? resource_id(r0) : 0),
                      static_cast<unsigned long long>(rd.Width), rd.Height, static_cast<unsigned>(rd.Format),
                      static_cast<unsigned>(planes[0].ColorSpace), int(plane_count));
     }
@@ -208,6 +227,126 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
                                  "as the GameDVR copy of the frame)");
     const bool compose = hdr0 || placement(planes[0]) || filter_of(planes[0]) != xbox_scale_filter_default || overlay;
 
+    static std::uint64_t dump_counter = 0;
+    ++dump_counter;
+    // LEONIDA_DUMP_FRAME=video samples after the first decoded plane reaches Vulkan.
+    constexpr std::uint64_t dump_video = UINT64_MAX;
+    static const std::uint64_t dump_frame = []() -> std::uint64_t {
+        char buf[8] = {};
+        size_t len = 0;
+        if (getenv_s(&len, buf, "LEONIDA_DUMP_FRAME") != 0 || len <= 1 || buf[0] == '0') return 0;
+        if (std::strcmp(buf, "video") == 0) return dump_video;
+        if (buf[0] < '0' || buf[0] > '9') return 1;
+        char* end = nullptr;
+        const auto frame = std::strtoull(buf, &end, 10);
+        return *end == '\0' && frame > 1 ? frame : 1;
+    }();
+    static std::uint64_t first_video_capture = 0;
+    if (dump_frame == dump_video && !first_video_capture && g_diag_video_uploaded.load(std::memory_order_relaxed))
+        first_video_capture = dump_counter + 4;
+    const bool capture_frame = dump_frame == dump_video
+        ? first_video_capture && (dump_counter == first_video_capture || dump_counter == first_video_capture + 60)
+        : dump_frame > 1 ? dump_counter == dump_frame
+                         : dump_frame == 1 && (dump_counter == 600 || dump_counter == 1000);
+    if (capture_frame) {
+        ID3D12Resource* src = planes[0].ppResources[0];
+        const D3D12_RESOURCE_DESC d = src->GetDesc();
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width > 0 && d.Height > 0 &&
+            (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+             d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
+            const UINT w = static_cast<UINT>(d.Width), h = d.Height;
+            std::vector<std::uint8_t> px(std::size_t(w) * h * 4, 0);
+            const HRESULT rhr = src->ReadFromSubresource(px.data(), w * 4, w * h * 4, 0, nullptr);
+            std::uint64_t nonzero = 0, sum_r = 0, sum_g = 0, sum_b = 0;
+            std::uint8_t max_r = 0, max_g = 0, max_b = 0;
+            for (std::size_t i = 0; i < px.size(); i += 4) {
+                if (px[i] || px[i + 1] || px[i + 2]) ++nonzero;
+                sum_r += px[i]; sum_g += px[i + 1]; sum_b += px[i + 2];
+                if (px[i] > max_r) max_r = px[i];
+                if (px[i + 1] > max_g) max_g = px[i + 1];
+                if (px[i + 2] > max_b) max_b = px[i + 2];
+            }
+            std::fprintf(stderr,
+                         "[rt] diag: FRAME_DUMP #%llu hr=0x%08lx %ux%u fmt=%d nonzero=%llu/%llu max=(%u,%u,%u) avg=(%llu,%llu,%llu)\n",
+                         static_cast<unsigned long long>(dump_counter), static_cast<unsigned long>(rhr), w, h,
+                         int(d.Format), static_cast<unsigned long long>(nonzero),
+                         static_cast<unsigned long long>(std::uint64_t(w) * h), unsigned(max_r), unsigned(max_g),
+                         unsigned(max_b), static_cast<unsigned long long>(sum_r / (std::uint64_t(w) * h)),
+                         static_cast<unsigned long long>(sum_g / (std::uint64_t(w) * h)),
+                         static_cast<unsigned long long>(sum_b / (std::uint64_t(w) * h)));
+            if (SUCCEEDED(rhr)) {
+                char path[128];
+                std::snprintf(path, sizeof(path), "Z:\\tmp\\leonida_frame_%llu.ppm",
+                              static_cast<unsigned long long>(dump_counter));
+                if (FILE* f = std::fopen(path, "wb")) {
+                    const UINT dw = w / 4, dh = h / 4;
+                    std::fprintf(f, "P6\n%u %u\n255\n", dw, dh);
+                    const bool bgr = (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                    for (UINT y = 0; y < dh; ++y) {
+                        for (UINT x = 0; x < dw; ++x) {
+                            const std::size_t off = (std::size_t(y * 4) * w + (x * 4)) * 4;
+                            const std::uint8_t rgb[3] = {bgr ? px[off + 2] : px[off], px[off + 1],
+                                                         bgr ? px[off] : px[off + 2]};
+                            std::fwrite(rgb, 1, 3, f);
+                        }
+                    }
+                    std::fclose(f);
+                }
+            }
+        }
+        // Also dump any other 4K render targets (e.g. offscreen Scaleform UI RT) at frame 600!
+        if (dump_counter == 600) {
+            std::vector<std::pair<std::uint64_t, ID3D12Resource*>> rts;
+            {
+                std::lock_guard lock(g_diag_rt_mu);
+                rts = g_diag_4k_rts;
+            }
+            int idx = 0;
+            for (const auto& [rt_id, rt_res] : rts) {
+                if (!rt_res || rt_res == planes[0].ppResources[0]) continue;
+                const D3D12_RESOURCE_DESC rd = rt_res->GetDesc();
+                if (rd.Format != DXGI_FORMAT_R8G8B8A8_UNORM && rd.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+                    rd.Format != DXGI_FORMAT_B8G8R8A8_UNORM && rd.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) continue;
+                const UINT rw = static_cast<UINT>(rd.Width), rh = rd.Height;
+                std::vector<std::uint8_t> rpx(std::size_t(rw) * rh * 4, 0);
+                const HRESULT rhr2 = rt_res->ReadFromSubresource(rpx.data(), rw * 4, rw * rh * 4, 0, nullptr);
+                std::uint64_t nz = 0, sr = 0, sg = 0, sb = 0;
+                std::uint8_t mr = 0, mg = 0, mb = 0;
+                for (std::size_t i = 0; i < rpx.size(); i += 4) {
+                    if (rpx[i] || rpx[i + 1] || rpx[i + 2]) ++nz;
+                    sr += rpx[i]; sg += rpx[i + 1]; sb += rpx[i + 2];
+                    if (rpx[i] > mr) mr = rpx[i];
+                    if (rpx[i + 1] > mg) mg = rpx[i + 1];
+                    if (rpx[i + 2] > mb) mb = rpx[i + 2];
+                }
+                std::fprintf(stderr,
+                             "[rt] diag: RT_DUMP #%d id=%llu hr=0x%08lx %ux%u fmt=%d nonzero=%llu/%llu max=(%u,%u,%u) avg=(%llu,%llu,%llu)\n",
+                             idx, static_cast<unsigned long long>(rt_id), static_cast<unsigned long>(rhr2), rw, rh,
+                             int(rd.Format), static_cast<unsigned long long>(nz),
+                             static_cast<unsigned long long>(std::uint64_t(rw) * rh), unsigned(mr), unsigned(mg),
+                             unsigned(mb), static_cast<unsigned long long>(sr / (std::uint64_t(rw) * rh)),
+                             static_cast<unsigned long long>(sg / (std::uint64_t(rw) * rh)),
+                             static_cast<unsigned long long>(sb / (std::uint64_t(rw) * rh)));
+                if (SUCCEEDED(rhr2) && nz > 0) {
+                    char rpath[128];
+                    std::snprintf(rpath, sizeof(rpath), "Z:\\tmp\\leonida_rt_%d.ppm", idx);
+                    if (FILE* rf = std::fopen(rpath, "wb")) {
+                        const UINT dw = rw / 4, dh = rh / 4;
+                        std::fprintf(rf, "P6\n%u %u\n255\n", dw, dh);
+                        for (UINT y = 0; y < dh; ++y)
+                            for (UINT x = 0; x < dw; ++x) {
+                                const std::size_t off = (std::size_t(y * 4) * rw + (x * 4)) * 4;
+                                const std::uint8_t rgb[3] = {rpx[off], rpx[off + 1], rpx[off + 2]};
+                                std::fwrite(rgb, 1, 3, rf);
+                            }
+                        std::fclose(rf);
+                    }
+                }
+                ++idx;
+            }
+        }
+    }
+
     if (compose) {
         // Every shown plane: a 2D texture, a source rectangle inside it, a placement inside the output.
         leonida::PresentPlanes composed;
@@ -248,6 +387,55 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
             tear = leonida::decide_present_sync(timing.late_us, timing.period_us, threshold) == leonida::PresentSync::immediate;
         }
         const HRESULT result = presenter_->present_planes(composed, sync_interval, tear);
+        static std::uint64_t dump_counter = 0;
+        ++dump_counter;
+        if (dump_frame == 1 && (dump_counter == 2500 || dump_counter == 4000)) {
+            ID3D12Resource* src = planes[0].ppResources[0];
+            const D3D12_RESOURCE_DESC d = src->GetDesc();
+            if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width > 0 && d.Height > 0 &&
+                (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                 d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
+                const UINT w = static_cast<UINT>(d.Width), h = d.Height;
+                std::vector<std::uint8_t> px(std::size_t(w) * h * 4, 0);
+                const HRESULT rhr = src->ReadFromSubresource(px.data(), w * 4, w * h * 4, 0, nullptr);
+                std::uint64_t nonzero = 0, sum_r = 0, sum_g = 0, sum_b = 0;
+                std::uint8_t max_r = 0, max_g = 0, max_b = 0;
+                for (std::size_t i = 0; i < px.size(); i += 4) {
+                    if (px[i] || px[i + 1] || px[i + 2]) ++nonzero;
+                    sum_r += px[i]; sum_g += px[i + 1]; sum_b += px[i + 2];
+                    if (px[i] > max_r) max_r = px[i];
+                    if (px[i + 1] > max_g) max_g = px[i + 1];
+                    if (px[i + 2] > max_b) max_b = px[i + 2];
+                }
+                std::fprintf(stderr,
+                             "[rt] diag: FRAME_DUMP #%llu hr=0x%08lx %ux%u fmt=%d nonzero=%llu/%llu max=(%u,%u,%u) avg=(%llu,%llu,%llu)\n",
+                             static_cast<unsigned long long>(dump_counter), static_cast<unsigned long>(rhr), w, h,
+                             int(d.Format), static_cast<unsigned long long>(nonzero),
+                             static_cast<unsigned long long>(std::uint64_t(w) * h), unsigned(max_r), unsigned(max_g),
+                             unsigned(max_b), static_cast<unsigned long long>(sum_r / (std::uint64_t(w) * h)),
+                             static_cast<unsigned long long>(sum_g / (std::uint64_t(w) * h)),
+                             static_cast<unsigned long long>(sum_b / (std::uint64_t(w) * h)));
+                if (SUCCEEDED(rhr)) {
+                    char path[128];
+                    std::snprintf(path, sizeof(path), "Z:\\tmp\\leonida_frame_%llu.ppm",
+                                  static_cast<unsigned long long>(dump_counter));
+                    if (FILE* f = std::fopen(path, "wb")) {
+                        const UINT dw = w / 4, dh = h / 4;
+                        std::fprintf(f, "P6\n%u %u\n255\n", dw, dh);
+                        const bool bgr = (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                        for (UINT y = 0; y < dh; ++y) {
+                            for (UINT x = 0; x < dw; ++x) {
+                                const std::size_t off = (std::size_t(y * 4) * w + (x * 4)) * 4;
+                                const std::uint8_t rgb[3] = {bgr ? px[off + 2] : px[off], px[off + 1],
+                                                             bgr ? px[off] : px[off + 2]};
+                                std::fwrite(rgb, 1, 3, f);
+                            }
+                        }
+                        std::fclose(f);
+                    }
+                }
+            }
+        }
         if (FAILED(result)) return pacer_.suspended() ? from_pacer(hr::invalid_state) : result;
         pacer_.commit_present_token(token, plane_count,
                                     tear && presenter_->last_present_tore() ? leonida::PresentSync::immediate

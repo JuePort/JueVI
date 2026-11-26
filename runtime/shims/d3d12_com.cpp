@@ -1492,16 +1492,39 @@ private:
     void record_draw(bool indexed, UINT count, UINT instances, UINT first, INT base_vertex, UINT first_instance) {
         static std::atomic<std::uint64_t> rd_n{0};
         const std::uint64_t n = rd_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 5 || (n % 300) == 0) {
+        if (n <= 15 || (n >= 1495 && n <= 1515) || (n % 300) == 0) {
             std::fprintf(stderr,
-                         "[rt] diag: record_draw #%llu pso=0x%llx layout=%p topo=%u vp=(%.0fx%.0f) "
-                         "sc=(%d,%d,%d,%d) dv=%p v=%u\n",
+                         "[rt] diag: record_draw #%llu pso=0x%llx idx=%d topo=%u v=%u rtvs=%u rtv0=%llu dsv=%llu "
+                         "vb0=0x%llx(str=%u,sz=%u) ib=0x%llx vp=(%.0fx%.0f)\n",
                          static_cast<unsigned long long>(n),
                          static_cast<unsigned long long>(graphics_pipeline_),
-                         static_cast<const void*>(graphics_.layout), static_cast<unsigned>(topology_),
-                         viewport_.width, viewport_.height,
-                         scissor_.left, scissor_.top, scissor_.right, scissor_.bottom,
-                         static_cast<const void*>(draw_views().get()), count);
+                         indexed ? 1 : 0, static_cast<unsigned>(topology_), count,
+                         static_cast<unsigned>(render_target_count_),
+                         static_cast<unsigned long long>(render_targets_[0].resource),
+                         static_cast<unsigned long long>(depth_.resource),
+                         static_cast<unsigned long long>(vertex_buffers_[0].va),
+                         vertex_buffers_[0].stride, vertex_buffers_[0].size,
+                         static_cast<unsigned long long>(index_.va),
+                         viewport_.width, viewport_.height);
+            if ((n == 1500 || n == 1510) && vertex_buffers_[0].va && vertex_buffers_[0].stride >= 12) {
+                const auto* base = reinterpret_cast<const std::uint8_t*>(vertex_buffers_[0].va);
+                for (UINT vi = 0; vi < 3; ++vi) {
+                    const auto* f = reinterpret_cast<const float*>(base + vi * vertex_buffers_[0].stride);
+                    const auto* u = reinterpret_cast<const std::uint32_t*>(base + vi * vertex_buffers_[0].stride);
+                    std::fprintf(stderr, "  vb0[%u]: f=(%.3f, %.3f, %.3f, %.3f, %.3f, %.3f) u=(%08x,%08x,%08x,%08x)\n",
+                                 vi, f[0], f[1], f[2], vertex_buffers_[0].stride >= 16 ? f[3] : 0.f,
+                                 vertex_buffers_[0].stride >= 20 ? f[4] : 0.f,
+                                 vertex_buffers_[0].stride >= 24 ? f[5] : 0.f,
+                                 u[0], u[1], u[2], vertex_buffers_[0].stride >= 16 ? u[3] : 0u);
+                }
+            }
+            if (indexed && (n == 1500 || n == 1501 || n == 1502) && index_.va) {
+                const auto* ib16 = reinterpret_cast<const std::uint16_t*>(index_.va);
+                std::fprintf(stderr, "  ib(fmt=%u, fi=%u, bv=%d): %u %u %u | %u %u %u\n",
+                             index_.format, first, base_vertex,
+                             unsigned(ib16[first]), unsigned(ib16[first + 1]), unsigned(ib16[first + 2]),
+                             unsigned(ib16[first + 3]), unsigned(ib16[first + 4]), unsigned(ib16[first + 5]));
+            }
         }
         if (!graphics_pipeline_ || !graphics_.layout || !topology_) return check(false);
         note_direct_heap_indexing(graphics_.layout);
@@ -1510,6 +1533,12 @@ private:
         if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;
         UserData data;
         graphics_user_data(false, data);  // the vertex window alone always fits
+        if (n == 1 || n == 3 || n == 4 || n == 2400 || n == 2401) {
+            std::fprintf(stderr, "[rt] diag: draw #%llu nonzero sgprs:", static_cast<unsigned long long>(n));
+            for (std::size_t si = 0; si < data.size(); ++si)
+                if (data[si]) std::fprintf(stderr, " s%zu=%08x", si, data[si]);
+            std::fprintf(stderr, "\n");
+        }
         leonida::Draw draw{graphics_pipeline_, data, draw_views(), depth_, index_, topology_, viewport_,
                            scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, indexed, count, instances,
                            first, base_vertex, first_instance};
@@ -1739,7 +1768,8 @@ public:
                     tables[table] = std::max(tables[table], descriptors);
             if (!tables.empty()) {
                 const auto start = std::chrono::steady_clock::now();
-                for (const auto& [table, descriptors] : tables) leonida::title_va_aliases().scan_table(table, descriptors);
+                for (auto it = tables.begin(); it != tables.end(); ++it)
+                    leonida::title_va_aliases().scan_table(it->first, it->second, it == tables.begin());
                 leonida::title_va_aliases().note_scan(std::uint64_t(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
                         .count()));

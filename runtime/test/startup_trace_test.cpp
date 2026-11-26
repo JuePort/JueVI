@@ -49,6 +49,7 @@ constexpr uint32_t kTextRva = 0x1000;
 constexpr uint32_t kCallerBase = kTextRva + 0x200;  // caller i at kCallerBase + 0x10 * i
 constexpr uint32_t kCallRetOffset = 10;             // sub rsp,0x28 (4) + call [rip+disp] (6)
 constexpr uint32_t kFaultRva = kTextRva + 0x220;
+constexpr uint32_t kFaultRegsRva = kTextRva + 0x240;
 constexpr const char* kImageName = "trace_image.bin";
 constexpr const char* kDebugText = "leonida trace probe \"quoted\"";
 constexpr const char* kAnsiText = "caf\xe9 probe";  // 0xE9: 'é' in code page 1252, never valid alone in UTF-8
@@ -105,6 +106,12 @@ std::vector<uint8_t> make_image() {
     const uint8_t fault[] = {0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0,  // mov rax, [0]
                              0xC3};                               // ret
     std::memcpy(text + (kFaultRva - kTextRva), fault, sizeof fault);
+    const uint8_t fault_regs[] = {
+        0x48, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12,  // movabs rax, 0x123456789abcdef0
+        0x4C, 0x8B, 0x14, 0x25, 0x00, 0x00, 0x00, 0x00,              // mov r10, [0]
+        0xC3                                                         // ret
+    };
+    std::memcpy(text + (kFaultRegsRva - kTextRva), fault_regs, sizeof fault_regs);
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     dir.VirtualAddress = kTextRva;
     dir.Size = 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR);
@@ -127,11 +134,22 @@ fs::path write_file(const fs::path& p, const std::vector<uint8_t>& bytes) {
 }
 
 using VoidFn = uint64_t(__cdecl*)(const char*);
+using FaultWithRegsFn = uint64_t(__cdecl*)(uint64_t rcx_val, uint64_t rdx_val, uint64_t r8_val, uint64_t r9_val);
 
 // Separate function: __try cannot share a frame with objects that have destructors.
 bool call_faulting(void* fn) {
     __try {
         reinterpret_cast<uint64_t(__cdecl*)()>(fn)();
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+    return false;
+}
+
+bool call_faulting_regs(void* fn, uint64_t rcx_val, uint64_t rdx_val, uint64_t r8_val, uint64_t r9_val) {
+    __try {
+        reinterpret_cast<FaultWithRegsFn>(fn)(rcx_val, rdx_val, r8_val, r9_val);
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
                                                                   : EXCEPTION_CONTINUE_SEARCH) {
         return true;
@@ -277,6 +295,116 @@ void test_trace(const fs::path& dir) {
     check(find_line(lines, "exit") == &lines.back(), "exit comes last");
 }
 
+void test_exception_diagnostics(const fs::path& dir) {
+    const fs::path image = dir / kImageName;
+    const fs::path trace = dir / "diag_trace.jsonl";
+    check(rt::d3d12_xs::g_slot133_trace_fn.load() == nullptr, "slot133 trace hook is null before open()");
+    check(rt::startup_trace::open(trace.c_str()), "open the exception diagnostics trace file");
+    check(rt::d3d12_xs::g_slot133_trace_fn.load() != nullptr, "slot133 trace hook is wired while open");
+
+    void* two_pages_raw = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    check(two_pages_raw != nullptr, "VirtualAlloc 2 pages for *rcx probe tests");
+    auto* two_pages = static_cast<uint8_t*>(two_pages_raw);
+
+    {
+        rt::Loader loader(dir);
+        rt::Module& m = loader.load(image);
+        void* fault_fn = m.base + kFaultRegsRva;
+
+        // 0: readable rcx + known registers
+        uint64_t readable_qword = 0x1122334455667788ull;
+        check(call_faulting_regs(fault_fn, reinterpret_cast<uint64_t>(&readable_qword), 0x2222222233333333ull,
+                                 0x4444444455555555ull, 0x6666666677777777ull),
+              "readable rcx AV caught");
+
+        // 1: non-canonical rcx (0x3f8000003f800000)
+        check(call_faulting_regs(fault_fn, 0x3f8000003f800000ull, 0, 0, 0), "non-canonical rcx AV caught");
+
+        // 2 & 3: PAGE_GUARD on page 1 (direct and straddling page0 -> page1), must stay PAGE_GUARD
+        DWORD old_prot = 0;
+        check(VirtualProtect(two_pages + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &old_prot) != 0,
+              "arm PAGE_GUARD on page 1");
+        check(call_faulting_regs(fault_fn, reinterpret_cast<uint64_t>(two_pages + 4096), 0, 0, 0),
+              "PAGE_GUARD rcx AV caught");
+        check(call_faulting_regs(fault_fn, reinterpret_cast<uint64_t>(two_pages + 4092), 0, 0, 0),
+              "cross-page into PAGE_GUARD rcx AV caught");
+        MEMORY_BASIC_INFORMATION mbi{};
+        check(VirtualQuery(two_pages + 4096, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & PAGE_GUARD) != 0,
+              "VEH *rcx probe preserves PAGE_GUARD intact");
+
+        // 4: cross-page 8B read across two committed PAGE_READWRITE pages
+        check(VirtualProtect(two_pages + 4096, 4096, PAGE_READWRITE, &old_prot) != 0,
+              "restore PAGE_READWRITE on page 1");
+        const uint64_t split_val = 0xAABBCCDDEEFF0011ull;
+        std::memcpy(two_pages + 4092, &split_val, sizeof(split_val));
+        check(call_faulting_regs(fault_fn, reinterpret_cast<uint64_t>(two_pages + 4092), 0, 0, 0),
+              "cross-page readable rcx AV caught");
+
+        // 5: PAGE_NOACCESS on page 1
+        check(VirtualProtect(two_pages + 4096, 4096, PAGE_NOACCESS, &old_prot) != 0,
+              "set PAGE_NOACCESS on page 1");
+        check(call_faulting_regs(fault_fn, reinterpret_cast<uint64_t>(two_pages + 4096), 0, 0, 0),
+              "PAGE_NOACCESS rcx AV caught");
+
+        // 6: Slot133DiagScope active vs cleared after scope exit
+        {
+            rt::d3d12_xs::Slot133DiagContext ctx{};
+            ctx.active = true;
+            ctx.arg_mode = 5;
+            ctx.stage = "smoke_stage";
+            ctx.va = 0x700010000ull;
+            ctx.dimension = 1;
+            ctx.width = 4096;
+            ctx.height = 1;
+            ctx.xbox_flags = 0x800;
+            ctx.pc_flags = 0;
+            ctx.state = 0xffffffffu;
+            const rt::d3d12_xs::Slot133DiagScope scope(ctx);
+            check(call_faulting_regs(fault_fn, 0, 0, 0, 0), "slot133-active AV caught");
+        }
+        // 7: after scope exit
+        check(call_faulting_regs(fault_fn, 0, 0, 0, 0), "post-scope AV caught");
+
+        if (const auto fn = rt::d3d12_xs::g_slot133_trace_fn.load()) fn("slot133_probe", "\"ok\":true");
+    }
+    rt::startup_trace::close();
+    check(rt::d3d12_xs::g_slot133_trace_fn.load() == nullptr, "slot133 trace hook cleared on close()");
+    VirtualFree(two_pages_raw, 0, MEM_RELEASE);
+
+    const auto lines = read_lines(trace);
+    std::vector<const std::string*> excs;
+    for (const auto& l : lines) {
+        if (l.find("\"kind\":\"exception\"") != std::string::npos) excs.push_back(&l);
+    }
+    check(excs.size() == 8, "recorded 8 exception events (got " + std::to_string(excs.size()) + ")");
+    if (excs.size() == 8) {
+        const std::string expected_tid = "\"tid\":" + std::to_string(GetCurrentThreadId());
+        check(has(excs[0], expected_tid), "exception includes tid");
+        check(has(excs[0], "\"regs\":{\"rax\":\"0x123456789abcdef0\""), "regs includes exact rax");
+        check(has(excs[0], "\"rdx\":\"0x2222222233333333\"") && has(excs[0], "\"r8\":\"0x4444444455555555\"") &&
+                  has(excs[0], "\"r9\":\"0x6666666677777777\"") && has(excs[0], "\"rsp\":\"0x") &&
+                  has(excs[0], "\"rbp\":\"0x"),
+              "regs includes rdx, r8, r9, rsp, rbp");
+        check(has(excs[0], "\"rcx_qword\":\"0x1122334455667788\""), "readable rcx emits rcx_qword");
+
+        check(has(excs[1], "\"rcx\":\"0x3f8000003f800000\"") && !has(excs[1], "\"rcx_qword\""),
+              "non-canonical rcx logs rcx register and omits rcx_qword");
+
+        check(!has(excs[2], "\"rcx_qword\""), "PAGE_GUARD omits rcx_qword");
+        check(!has(excs[3], "\"rcx_qword\""), "straddling PAGE_GUARD omits rcx_qword");
+
+        check(has(excs[4], "\"rcx_qword\":\"0xaabbccddeeff0011\""), "cross-page readable rcx emits exact rcx_qword");
+
+        check(!has(excs[5], "\"rcx_qword\""), "PAGE_NOACCESS omits rcx_qword");
+
+        check(has(excs[6], "\"slot133\":{\"arg_mode\":5,\"stage\":\"smoke_stage\",\"va\":\"0x700010000\""),
+              "slot133 context emitted while Slot133DiagScope is active");
+        check(!has(excs[7], "\"slot133\""), "slot133 context omitted after Slot133DiagScope exit");
+    }
+    const std::string* probe = find_line(lines, "slot133_probe");
+    check(has(probe, "\"ok\":true"), "slot133 trace hook emitted event while trace open");
+}
+
 }  // namespace
 
 int wmain() {
@@ -285,6 +413,7 @@ int wmain() {
         test_disabled_is_silent();
         test_existing_file_is_kept(dir);
         test_trace(dir);
+        test_exception_diagnostics(dir);
         std::error_code ec;
         fs::remove_all(dir, ec);
     } catch (const std::exception& e) {
