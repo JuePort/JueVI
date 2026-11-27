@@ -262,22 +262,32 @@ void test_virtual_alloc(XMemVirtualAllocFn virtual_alloc, XMemGetWriteWatchFn ge
         check(VirtualFree(attributed, 0, MEM_RELEASE), "release the attributed region");
     }
 
-    // The retail executable's GPU pools: the attribute word is recorded, and the PAGE_GRAPHICS_* bits are dropped.
+    // The matched CPU and GPU reservations expose the same offsets to the texture uploader.
     MEMORY_BASIC_INFORMATION mbi{};
-    void* const pool = virtual_alloc(nullptr, SIZE_T{8} << 30, MEM_RESERVE | 0x20400000, 0x21, PAGE_READWRITE);
+    constexpr SIZE_T pool_size = SIZE_T{8} << 30;
+    using VirtualFreeFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+    const auto title_free = reinterpret_cast<VirtualFreeFn>(rt::shims::find("kernel32.dll", "VirtualFree"));
+    void* const pool = virtual_alloc(nullptr, pool_size, MEM_RESERVE | 0x20400000, 0x21, PAGE_READWRITE);
     check(pool != nullptr, "attributes 0x21 with 64 KiB pages reserves 8 GiB");
     if (pool) {
         check(VirtualQuery(pool, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE, "the 8 GiB pool is reserve-only");
-        check(VirtualFree(pool, 0, MEM_RELEASE), "release the 8 GiB pool");
     }
 
-    void* const noaccess = virtual_alloc(nullptr, 0x10000, MEM_RESERVE | 0x20400000, 0x3, 0x801);
+    void* const noaccess = virtual_alloc(nullptr, pool_size, MEM_RESERVE | 0x20400000, 0x3, 0x801);
     check(noaccess != nullptr, "attributes 0x3 with protect PAGE_GRAPHICS_NOACCESS|PAGE_NOACCESS succeeds");
     if (noaccess) {
         check(VirtualQuery(noaccess, &mbi, sizeof mbi) && mbi.AllocationProtect == PAGE_NOACCESS,
               "protect 0x801 becomes PAGE_NOACCESS");
-        check(VirtualFree(noaccess, 0, MEM_RELEASE), "release the PAGE_NOACCESS pool");
+        namespace views = leonida::title_texture_views;
+        const auto gpu = reinterpret_cast<std::uintptr_t>(noaccess);
+        const auto cpu = reinterpret_cast<std::uintptr_t>(pool);
+        check(pool && views::cpu_address(gpu + 0x20000, 0x10000) == cpu + 0x20000,
+              "GPU view resolves to the matching CPU pool offset");
+        check(views::cpu_address(gpu + pool_size - 1, 2) == 0, "lookup respects the mapped view's extent");
+        check(title_free && title_free(noaccess, 0, MEM_RELEASE), "release the PAGE_NOACCESS pool through the shim");
+        check(views::cpu_address(gpu, 1) == 0, "released GPU view resolves to no CPU address");
     }
+    if (pool) check(title_free && title_free(pool, 0, MEM_RELEASE), "release the 8 GiB pool through the shim");
 
     void* const gpu = virtual_alloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, 0x183, 0x22004);
     check(gpu != nullptr, "attributes 0x183 with protect 0x22004 succeeds");

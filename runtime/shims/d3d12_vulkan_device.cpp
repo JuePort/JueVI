@@ -29,6 +29,9 @@ extern "C" void leonida_diag_note_video_upload();
 #include "../src/cached_pso.h"
 #include "../src/conservative_raster.h"
 #include "../src/resource_detile.h"
+#include "../src/gfx10_tiling.h"
+#include "../src/gfx10_layout.h"
+#include "../src/resource_detile.h"
 #include "../src/shader_library.h"
 #include "../src/title_page_watch.h"
 #include "../src/spirv_f16_halves.h"
@@ -3166,8 +3169,9 @@ public:
                                                 std::max<std::uint32_t>(1u, binding_.volume ? 1u : desc_.DepthOrArraySize);
                     bytes = static_cast<std::size_t>(std::max<std::uint64_t>(total, 65536ull));
                 }
-                cpu_va_backing_.assign(bytes, 0);
-                va_ = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cpu_va_backing_.data());
+                const std::size_t aligned = (bytes + 65535u) & ~std::size_t(65535u);
+                if (!cpu_va_backing_.allocate(aligned, aligned)) return 0;
+                va_ = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cpu_va_backing_.ptr);
                 static std::atomic<int> logged{0};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
                     std::fprintf(stderr, "[rt] diag: Texture::GetGPUVirtualAddress allocated %zu B at 0x%llx (w=%llu h=%u fmt=%d)\n",
@@ -3232,14 +3236,22 @@ public:
             const UINT row_pitch = static_cast<UINT>((r.row_bytes + 255u) & ~255ull);
             const UINT slice_pitch = static_cast<UINT>(std::uint64_t(row_pitch) * r.rows);
             const std::size_t total = std::size_t(slice_pitch) * std::max(1u, r.slices);
+            // Xbox titles compute texture Map sizes with XG tiled layouts (64 KiB tile granularity and full mip/array
+            // spans). Back the mapped pointer with VirtualAlloc + a trailing PAGE_NOACCESS guard page sized to at least
+            // the full texture estimate (min 64 KiB) so tiled/oversized writes never corrupt the process heap.
+            std::uint64_t full_bytes = total;
+            if (desc_.MipLevels > 1) full_bytes = full_bytes * 2;
+            const std::uint64_t array_mult = binding_.volume ? 1ull : std::max<std::uint64_t>(1ull, desc_.DepthOrArraySize);
+            full_bytes = std::max<std::uint64_t>(full_bytes * array_mult, 65536ull);
+            const std::size_t backing = static_cast<std::size_t>((full_bytes + 65535ull) & ~65535ull);
             std::lock_guard lock(cpu_maps_mutex_);
             auto& entry = cpu_maps_[subresource];
-            if (entry.bytes.size() != total) {
-                entry.bytes.assign(total, 0);
+            if (!entry.ptr || entry.size != total || entry.alloc_size < backing) {
+                if (!entry.allocate(total, backing)) return E_OUTOFMEMORY;
                 entry.row_pitch = row_pitch;
                 entry.slice_pitch = slice_pitch;
             }
-            *data = entry.bytes.data();
+            *data = entry.ptr;
             return S_OK;
         }
         if (!mapped_ || subresource != 0) {
@@ -3262,9 +3274,9 @@ public:
         if (video_plane) upload_lock.lock();
         std::lock_guard lock(cpu_maps_mutex_);
         auto it = cpu_maps_.find(subresource);
-        if (it == cpu_maps_.end() || it->second.bytes.empty()) return;
+        if (it == cpu_maps_.end() || !it->second.ptr || it->second.size == 0) return;
         auto& map = it->second;
-        auto copy = map.bytes;
+        std::vector<std::uint8_t> copy(map.ptr, map.ptr + map.size);
         if (FAILED(cpu_copy(true, subresource, nullptr, copy.data(), map.row_pitch, map.slice_pitch, true))) return;
         // The console decoder keeps the mapped addresses for its 8-bit Y, U and V planes.
         if (video_plane) {
@@ -3282,21 +3294,42 @@ public:
         UINT subresource;
         UINT width, height, row_pitch;
         std::vector<std::uint8_t> bytes;
+        std::uint64_t tiled_stamp = 0, tiled_epoch = 0;
     };
+
+    void track_tiled_backing(void* address, leonida::gfx10::PlaneLayout layout) {
+        auto backing = std::make_unique<TiledBacking>();
+        backing->address = reinterpret_cast<std::uintptr_t>(address);
+        backing->uploaded.resize(layout.slices * layout.mips_count);
+        backing->layout = std::move(layout);
+        std::lock_guard lock(device_.mapped_texture_mutex);
+        device_.mapped_textures.insert(this);
+        tiled_backing_ = std::move(backing);
+        tracked_cpu_map_ = true;
+    }
 
     void collect_mapped_uploads(std::vector<MappedUpload>& uploads) {
         std::lock_guard lock(cpu_maps_mutex_);
+        collect_tiled_uploads(uploads);
         for (const auto& [subresource, map] : cpu_maps_) {
-            if (map.uploaded.empty() || map.bytes == map.uploaded) continue;
+            if (!map.ptr || map.size == 0 || map.uploaded.empty()) continue;
+            if (map.uploaded.size() == map.size && std::memcmp(map.ptr, map.uploaded.data(), map.size) == 0) continue;
             Region r{};
             if (region(subresource, nullptr, r))
-                uploads.push_back({this, subresource, UINT(r.row_bytes), r.rows, map.row_pitch, map.bytes});
+                uploads.push_back(
+                    {this, subresource, UINT(r.row_bytes), r.rows, map.row_pitch,
+                     std::vector<std::uint8_t>(map.ptr, map.ptr + map.size)});
         }
     }
 
     void commit_mapped_upload(MappedUpload& upload) {
         std::lock_guard lock(cpu_maps_mutex_);
-        cpu_maps_.at(upload.subresource).uploaded = std::move(upload.bytes);
+        if (upload.tiled_stamp) {
+            tiled_backing_->uploaded[upload.subresource] = upload.tiled_stamp;
+            tiled_backing_->examined = upload.tiled_epoch;
+        } else {
+            cpu_maps_.at(upload.subresource).uploaded = std::move(upload.bytes);
+        }
     }
 
     // CPU copies into and out of a texture subresource. D3D12 completes them before returning and leaves it to
@@ -3316,6 +3349,64 @@ public:
     }
 
 private:
+    struct TiledBacking {
+        std::uintptr_t address = 0;
+        leonida::gfx10::PlaneLayout layout;
+        std::vector<std::uint64_t> uploaded;
+        std::uint64_t examined = UINT64_MAX;
+    };
+
+    // VIctory refreshes title-backed textures in a submission prelude. XMem's page stamps let the Vulkan path
+    // find changed, fully resident mips before the draws and retry unpopulated mips when their pages arrive.
+    void collect_tiled_uploads(std::vector<MappedUpload>& uploads) {
+        if (!tiled_backing_) return;
+        auto& backing = *tiled_backing_;
+        const auto epoch = leonida::physical_texture_pages::epoch();
+        if (backing.examined == epoch) return;
+        const auto first_upload = uploads.size();
+        const auto& pl = backing.layout;
+        std::vector<std::uint8_t> tiled;
+        for (UINT s = 0; s < pl.slices; ++s) {
+            for (UINT m = 0; m < pl.mips_count; ++m) {
+                const UINT subresource = s * pl.mips_count + m;
+                const auto& ml = pl.mips[m];
+                const std::uint64_t origin = std::uint64_t(s) * pl.slice_size + ml.offset;
+                const std::size_t bytes = ml.in_tail ? pl.alignment : std::uint64_t(ml.pitch) * ml.rows * pl.element_bytes;
+                if (origin > UINTPTR_MAX - backing.address) continue;
+                const auto address = backing.address + static_cast<std::uintptr_t>(origin);
+                auto source = address;
+                auto stamp = leonida::physical_texture_pages::resident_stamp(source, bytes);
+                if (!stamp && !leonida::physical_texture_pages::resident_stamp(address, 1)) {
+                    if (const auto cpu_view = leonida::title_texture_views::cpu_address(address, bytes)) {
+                        source = cpu_view;
+                        stamp = leonida::physical_texture_pages::resident_stamp(source, bytes);
+                    }
+                }
+                if (!stamp || stamp == backing.uploaded[subresource]) continue;
+                if (source != address) {
+                    // Query the reserved GPU view only when its CPU pages have new data to upload.
+                    MEMORY_BASIC_INFORMATION info{};
+                    if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
+                        info.State != MEM_RESERVE) continue;
+                }
+                Region r{};
+                if (!region(subresource, nullptr, r)) continue;
+                constexpr UINT align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+                const UINT pitch = (static_cast<UINT>(r.row_bytes) + align - 1) & ~(align - 1);
+                const auto linear_size = std::size_t(pitch) * r.rows;
+                tiled.resize(bytes);
+                if (!copy_guarded(tiled.data(), reinterpret_cast<const std::uint8_t*>(source), bytes, false) ||
+                    leonida::physical_texture_pages::resident_stamp(source, bytes) != stamp) continue;
+                MappedUpload upload{this, subresource, r.box.right, r.box.bottom, pitch,
+                                    std::vector<std::uint8_t>(linear_size), stamp, epoch};
+                if (pl.copy_subresource(true, tiled.data(), upload.bytes.data(), m, s, pitch, 0, origin) ==
+                    leonida::gfx10::CopyStatus::ok)
+                    uploads.push_back(std::move(upload));
+            }
+        }
+        if (first_upload == uploads.size()) backing.examined = epoch;
+    }
+
     // One subresource region in copy units: rows of texels, or of 4x4 blocks for block-compressed formats.
     struct Region {
         VkImageSubresourceLayers layers;
@@ -3554,15 +3645,65 @@ private:
     bool r9g9b9e5_as_r32_uint_ = false;
     bool a8_as_alpha_ = false;
     struct CpuMapBuffer {
-        std::vector<std::uint8_t> bytes;
+        std::uint8_t* ptr = nullptr;
+        std::size_t size = 0;
+        std::size_t alloc_size = 0;
         std::vector<std::uint8_t> uploaded;
         UINT row_pitch = 0;
         UINT slice_pitch = 0;
+
+        CpuMapBuffer() = default;
+        ~CpuMapBuffer() { reset(); }
+        CpuMapBuffer(const CpuMapBuffer&) = delete;
+        CpuMapBuffer& operator=(const CpuMapBuffer&) = delete;
+        CpuMapBuffer(CpuMapBuffer&& o) noexcept
+            : ptr(o.ptr), size(o.size), alloc_size(o.alloc_size), uploaded(std::move(o.uploaded)),
+              row_pitch(o.row_pitch), slice_pitch(o.slice_pitch) {
+            o.ptr = nullptr;
+            o.size = 0;
+            o.alloc_size = 0;
+        }
+        CpuMapBuffer& operator=(CpuMapBuffer&& o) noexcept {
+            if (this != &o) {
+                reset();
+                ptr = o.ptr;
+                size = o.size;
+                alloc_size = o.alloc_size;
+                uploaded = std::move(o.uploaded);
+                row_pitch = o.row_pitch;
+                slice_pitch = o.slice_pitch;
+                o.ptr = nullptr;
+                o.size = 0;
+                o.alloc_size = 0;
+            }
+            return *this;
+        }
+        void reset() {
+            if (ptr) ::VirtualFree(ptr, 0, MEM_RELEASE);
+            ptr = nullptr;
+            size = 0;
+            alloc_size = 0;
+        }
+        bool allocate(std::size_t logical_size, std::size_t backing_size) {
+            reset();
+            constexpr std::size_t kPage = 4096;
+            const std::size_t data_bytes = (backing_size + kPage - 1) & ~(kPage - 1);
+            auto* p = static_cast<std::uint8_t*>(
+                ::VirtualAlloc(nullptr, data_bytes + kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!p) return false;
+            DWORD old_prot = 0;
+            ::VirtualProtect(p + data_bytes, kPage, PAGE_NOACCESS, &old_prot);
+            ptr = p;
+            size = logical_size;
+            alloc_size = data_bytes;
+            return true;
+        }
     };
     std::mutex cpu_maps_mutex_;
+    std::unique_ptr<TiledBacking> tiled_backing_;
     std::unordered_map<UINT, CpuMapBuffer> cpu_maps_;
     bool tracked_cpu_map_ = false;
-    std::vector<std::uint8_t> cpu_va_backing_;
+    CpuMapBuffer cpu_va_backing_;
     std::uint64_t image_address_ = 0;  // what a T# names the texture by
     bool rgb96_ = false;
     VkImageAspectFlags aspects_ = 0;
@@ -6707,9 +6848,17 @@ public:
                     state_.context->defer_destroy(Kind::buffer, overflow.buffer);
                     state_.context->defer_destroy(Kind::device_memory, overflow.memory);
                 }
-                for (auto& upload : batch->uploads) upload.texture->commit_mapped_upload(upload);
-                leonida_diag_note_video_upload();
-                log_once("submitted modified mapped video planes with the draws; planes", int(batch->uploads.size()));
+                unsigned tiled = 0;
+                for (auto& upload : batch->uploads) {
+                    upload.texture->commit_mapped_upload(upload);
+                    tiled += upload.tiled_stamp != 0;
+                }
+                if (tiled) log_once("submitted streamed texture mips with the draws; mips", int(tiled));
+                if (tiled != batch->uploads.size()) {
+                    leonida_diag_note_video_upload();
+                    log_once("submitted modified mapped video planes with the draws; planes",
+                             int(batch->uploads.size() - tiled));
+                }
             } else if (!pooled) {
                 state_.destroy_mapped_staging(overflow);
             }
@@ -8421,6 +8570,188 @@ public:
         return hr;
     }
 
+    // Slot 133 / slot 70 console-tiled 2D shader-readable textures. Explicitly tiled XMem textures refresh on
+    // submission as pages arrive. Ordinary readable texture memory keeps the synchronous create-time upload.
+    HRESULT create_tiled_texture_at_host_address(void* address, const D3D12_RESOURCE_DESC& desc, UINT xbox_layout,
+                                                 std::uint32_t layout, REFIID riid, void** out) {
+        if (!address || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize == 0 ||
+            desc.SampleDesc.Count != 1)
+            return E_NOTIMPL;
+        // Only detile read-only shader-resource textures (slot 70 passes 6; slot 133 streamed textures pass 6 or 1).
+        // Transient GPU scratch/aliasing textures (UNDEFINED=0xffffffff, COMMON=0, COPY_DEST=8, etc.) are written by the GPU.
+        if (layout != 6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */ &&
+            layout != 1u /* D3D12_BARRIER_LAYOUT_GENERIC_READ */)
+            return E_NOTIMPL;
+        constexpr UINT kWriteFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (static_cast<UINT>(desc.Flags) & kWriteFlags) return E_NOTIMPL;
+        const Format fmt = state_.texture_format(desc);
+        if (fmt.format == VK_FORMAT_UNDEFINED || fmt.aspects != VK_IMAGE_ASPECT_COLOR_BIT || fmt.rgb96)
+            return E_NOTIMPL;
+        const leonida::BlockFormat bf = leonida::block_format(fmt.format, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!bf.bytes || (bf.block != 1 && bf.block != 4)) return E_NOTIMPL;
+        if (bf.bytes != 1 && bf.bytes != 2 && bf.bytes != 4 && bf.bytes != 8 && bf.bytes != 16) return E_NOTIMPL;
+        if (desc.Width == 0 || desc.Width > leonida::gfx10::kMaxExtent ||
+            desc.Height == 0 || desc.Height > leonida::gfx10::kMaxExtent)
+            return E_NOTIMPL;
+
+        const auto is_committed_readable = [](std::uintptr_t base, std::size_t bytes) -> bool {
+            if (bytes == 0 || bytes > UINTPTR_MAX - base) return false;
+            for (auto cursor = base; cursor < base + bytes;) {
+                MEMORY_BASIC_INFORMATION region{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &region, sizeof(region)) ||
+                    region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                    return false;
+                const auto end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+                if (end <= cursor) return false;
+                cursor = end;
+            }
+            return true;
+        };
+
+        const std::uint32_t w = static_cast<std::uint32_t>(desc.Width);
+        const std::uint32_t h = desc.Height;
+        const std::uint32_t slices = desc.DepthOrArraySize;
+        const std::uint32_t max_dim = std::max(w, h);
+        const std::uint32_t full_mips = 32u - static_cast<std::uint32_t>(std::countl_zero(max_dim));
+        const std::uint32_t mip_count = desc.MipLevels ? std::min<std::uint32_t>(desc.MipLevels, full_mips) : full_mips;
+        if (mip_count == 0 || mip_count > leonida::gfx10::kMaxMips) return E_NOTIMPL;
+
+        const auto base = reinterpret_cast<std::uintptr_t>(address);
+        std::uint32_t sw = (xbox_layout & 0x100u) ? (xbox_layout & 0xFFu) : 0u;
+        const bool explicit_tiling = sw != 0;
+        leonida::gfx10::PlaneLayout pl{};
+        bool have_layout = false;
+        if (sw != 0) {
+            have_layout = leonida::gfx10::build_plane_layout(leonida::gfx10::kDim2D, w, h, slices, mip_count,
+                                                             bf.bytes, bf.block, 1u, sw, pl) &&
+                          pl.addressable();
+        } else {
+            // Unknown Xbox layout: prefer SW_64KB_D (10) if readable, else SW_4KB_S (5).
+            if (leonida::gfx10::build_plane_layout(leonida::gfx10::kDim2D, w, h, slices, mip_count,
+                                                   bf.bytes, bf.block, 1u, 10u, pl) &&
+                pl.addressable() && is_committed_readable(base, static_cast<std::size_t>(pl.bytes_from(mip_count - 1u)))) {
+                sw = 10u;
+                have_layout = true;
+            } else if (leonida::gfx10::build_plane_layout(leonida::gfx10::kDim2D, w, h, slices, mip_count,
+                                                          bf.bytes, bf.block, 1u, 5u, pl) &&
+                       pl.addressable()) {
+                sw = 5u;
+                have_layout = true;
+            }
+        }
+        if (!have_layout) return E_NOTIMPL;
+
+        // Check that at least the smallest mip of slice 0 is committed & readable before creating the Vulkan image.
+        const auto mip_range_readable = [&](std::uint32_t s, std::uint32_t m) -> bool {
+            const auto& ml = pl.mips[m];
+            const std::uint64_t slice_base = std::uint64_t(s) * pl.slice_size;
+            const std::uint64_t mip_start = slice_base + (ml.in_tail ? 0ull : ml.offset);
+            const std::uint64_t mip_bytes =
+                ml.in_tail ? pl.alignment : (std::uint64_t(ml.pitch) * ml.rows * pl.element_bytes);
+            return is_committed_readable(base + static_cast<std::uintptr_t>(mip_start),
+                                         static_cast<std::size_t>(mip_bytes));
+        };
+        // Skip CPU detile + synchronous staging submit if all readable mips are all-zero (empty scratch/unpopulated pages).
+        const auto has_nonzero_bytes = [](const std::uint8_t* p, std::size_t n) -> bool {
+            const std::size_t words = n / sizeof(std::uint64_t);
+            const auto* wptr = reinterpret_cast<const std::uint64_t*>(p);
+            for (std::size_t i = 0; i < words; ++i) {
+                if (wptr[i] != 0) return true;
+            }
+            for (std::size_t i = words * sizeof(std::uint64_t); i < n; ++i) {
+                if (p[i] != 0) return true;
+            }
+            return false;
+        };
+        bool any_readable = false;
+        bool any_nonzero = false;
+        MEMORY_BASIC_INFORMATION first_region{};
+        bool deferred = explicit_tiling && VirtualQuery(address, &first_region, sizeof(first_region)) &&
+                        first_region.State == MEM_RESERVE;
+        const auto* base_bytes = static_cast<const std::uint8_t*>(address);
+        for (std::uint32_t m = 0; m < mip_count && !deferred; ++m) {
+            const auto& ml = pl.mips[m];
+            const std::uint64_t mip_start = ml.in_tail ? 0ull : ml.offset;
+            if (explicit_tiling && leonida::physical_texture_pages::resident_stamp(base + mip_start, 1)) {
+                deferred = true;
+                break;
+            }
+            if (!mip_range_readable(0, m)) continue;
+            any_readable = true;
+            const std::uint64_t mip_bytes =
+                ml.in_tail ? pl.alignment : (std::uint64_t(ml.pitch) * ml.rows * pl.element_bytes);
+            if (has_nonzero_bytes(base_bytes + mip_start, static_cast<std::size_t>(mip_bytes))) {
+                any_nonzero = true;
+                break;
+            }
+        }
+        if (!deferred && (!any_readable || !any_nonzero)) return E_NOTIMPL;
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        const D3D12_RESOURCE_STATES initial = state_for_barrier_layout(layout);
+        ID3D12Resource* texture = nullptr;
+        const auto heap_flags = deferred ? D3D12_HEAP_FLAG_NONE : D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        HRESULT hr = CreateCommittedResource(&heap, heap_flags, &desc, initial, nullptr,
+                                             IID_PPV_ARGS(&texture));
+        if (FAILED(hr) && initial != D3D12_RESOURCE_STATE_COMMON)
+            hr = CreateCommittedResource(&heap, heap_flags, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                         nullptr, IID_PPV_ARGS(&texture));
+        if (FAILED(hr)) return hr;
+        if (deferred) {
+            try {
+                Resource::from<Resource>(texture)->track_tiled_backing(address, std::move(pl));
+                log_once("tiled title texture uses deferred XMem uploads; layout", int(sw));
+                hr = texture->QueryInterface(riid, out);
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            }
+            texture->Release();
+            return hr;
+        }
+
+        std::vector<std::uint8_t> linear;
+        std::uint32_t mips_uploaded = 0;
+        const auto* tiled_src = static_cast<const std::uint8_t*>(address);
+        for (std::uint32_t s = 0; s < slices && SUCCEEDED(hr); ++s) {
+            for (std::uint32_t m = 0; m < mip_count && SUCCEEDED(hr); ++m) {
+                if (!mip_range_readable(s, m)) continue;
+                const auto& ml = pl.mips[m];
+                const std::uint32_t row_pitch = ml.width * pl.element_bytes;
+                const std::size_t linear_bytes = std::size_t(row_pitch) * ml.height;
+                try {
+                    if (linear.size() < linear_bytes) linear.resize(linear_bytes);
+                } catch (const std::bad_alloc&) {
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
+                if (pl.copy_subresource(true, tiled_src, linear.data(), m, s, row_pitch,
+                                        static_cast<std::uint32_t>(linear_bytes)) == leonida::gfx10::CopyStatus::ok) {
+                    const UINT sub = s * mip_count + m;
+                    hr = texture->WriteToSubresource(sub, nullptr, linear.data(), row_pitch, 0);
+                    if (SUCCEEDED(hr)) ++mips_uploaded;
+                }
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            if (w >= 64 && h >= 64) {
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 20)
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: tiled 2D texture detiled (%ux%ux%u mips=%u/%u fmt=%d sw=0x%x size=%llu B)\n",
+                                 w, h, slices, mips_uploaded, mip_count * slices, int(desc.Format), sw,
+                                 static_cast<unsigned long long>(pl.size));
+            }
+            hr = texture->QueryInterface(riid, out);
+        }
+        texture->Release();
+        return hr;
+    }
+
     // create_buffer_at_host_address (Xbox device slot 133). The heap the resource reports is CUSTOM / WRITE_BACK / L0,
     // what OpenExistingHeapFromAddress gives the same pages, since the CPU keeps writing them.
     // A D3D12_BARRIER_LAYOUT (what Xbox slot 133 passes, as PC CreatePlacedResource2 does) as the legacy initial state
@@ -8474,6 +8805,14 @@ public:
                 rt::d3d12_xs::g_slot133_diag.stage = "linear_tex";
                 return d3d12_trace::result("Xbox CreatePlacedResourceX (linear texture)",
                                            create_linear_texture_at_host_address(address, pc_desc, riid, out));
+            }
+            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize >= 1 &&
+                desc.SampleDesc.Count == 1) {
+                rt::d3d12_xs::g_slot133_diag.stage = "tiled_tex";
+                const HRESULT tiled_hr = create_tiled_texture_at_host_address(
+                    address, pc_desc, static_cast<UINT>(desc.Layout), layout, riid, out);
+                if (tiled_hr != E_NOTIMPL)
+                    return d3d12_trace::result("Xbox CreatePlacedResourceX (tiled texture)", tiled_hr);
             }
             // Other textures use the existing committed DEFAULT backing.
             log_once("a title-placed texture (device slot 133) is an ordinary committed texture, not the title's pages; "

@@ -68,7 +68,41 @@ void note_attributes(const char* api, uint64_t attributes, size_t size, const vo
     rt::startup_trace::event("xmem_attributes", fields);
 }
 
-void* allocate_block(size_t size) { return _aligned_malloc(size ? size : 1, kAlign); }
+struct GuardAlloc {
+    void* base = nullptr;
+    size_t total_bytes = 0;
+    size_t req_size = 0;
+};
+
+bool xmem_guard_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("LEONIDA_XMEM_GUARD");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return enabled;
+}
+
+std::mutex g_guard_mutex;
+std::unordered_map<void*, GuardAlloc> g_guard_allocs;
+
+void* allocate_block(size_t size) {
+    const size_t n = size ? size : 1;
+    if (!xmem_guard_enabled()) return _aligned_malloc(n, kAlign);
+    constexpr size_t kPage = 4096;
+    const size_t aligned_n = (n + kAlign - 1) & ~(kAlign - 1);
+    const size_t data_pages = (aligned_n + kPage - 1) / kPage;
+    const size_t total_bytes = (data_pages + 1) * kPage;
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, total_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!base) return nullptr;
+    DWORD old_prot = 0;
+    VirtualProtect(base + data_pages * kPage, kPage, PAGE_NOACCESS, &old_prot);
+    void* user = base + data_pages * kPage - aligned_n;
+    {
+        const std::lock_guard lock(g_guard_mutex);
+        g_guard_allocs.emplace(user, GuardAlloc{base, total_bytes, n});
+    }
+    return user;
+}
 
 // Every block and range the title gets here is recorded as the title's memory (src/title_va_alias.h): a shader
 // address into it can be given a GPU copy, and an address anywhere else cannot.
@@ -80,6 +114,23 @@ void* title_block(size_t size) {
 
 void free_title_block(void* p) {
     if (p) leonida::title_va_aliases().remove_title_memory(reinterpret_cast<uintptr_t>(p));
+    if (p && xmem_guard_enabled()) {
+        GuardAlloc ga{};
+        bool found = false;
+        {
+            const std::lock_guard lock(g_guard_mutex);
+            if (auto it = g_guard_allocs.find(p); it != g_guard_allocs.end()) {
+                ga = it->second;
+                g_guard_allocs.erase(it);
+                found = true;
+            }
+        }
+        if (found) {
+            DWORD old_prot = 0;
+            VirtualProtect(ga.base, ga.total_bytes, PAGE_NOACCESS, &old_prot);
+            return;
+        }
+    }
     _aligned_free(p);
 }
 
@@ -329,18 +380,43 @@ bool isolate_placeholder(void* address, SIZE_T size) {
     return VirtualFree(address, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE;
 }
 
-PVOID reserve_placeholder(void* address, SIZE_T size, SIZE_T alignment) {
-    MEM_ADDRESS_REQUIREMENTS requirements{};
-    MEM_EXTENDED_PARAMETER parameter{};
-    ULONG parameter_count = 0;
-    if (!address && alignment > kXmemPageSize64k) {
-        requirements.Alignment = alignment;
+constexpr ULONGLONG kXmemAddress32Bit = 0x4;
+
+// Xbox Series XMemVirtualAlloc address bounds: bit 2 requests 32-bit (< 4 GiB) VA;
+// otherwise [4 GiB, 2^bits) where bits is 40 by default or (47 - ((attributes >> 12) & 7)).
+void xmem_address_range(ULONGLONG attributes, uintptr_t& lowest, uintptr_t& highest) {
+    if (attributes & kXmemAddress32Bit) {
+        lowest = 0;
+        highest = 0xFFFFFFFFull;
+        return;
+    }
+    const unsigned field = static_cast<unsigned>((attributes >> 12) & 7u);
+    const unsigned bits = (field == 0u) ? 40u : (47u - field);
+    lowest = 1ull << 32;
+    highest = (1ull << bits) - 1ull;
+}
+
+PVOID alloc_with_requirements(void* address, SIZE_T size, DWORD host_type, DWORD host_prot, SIZE_T alignment,
+                              ULONGLONG attributes) {
+    if (!address && placeholder_api().available()) {
+        uintptr_t lowest = 0, highest = 0;
+        xmem_address_range(attributes, lowest, highest);
+        MEM_ADDRESS_REQUIREMENTS requirements{};
+        requirements.LowestStartingAddress = reinterpret_cast<PVOID>(lowest);
+        requirements.HighestEndingAddress = reinterpret_cast<PVOID>(highest);
+        if (alignment > kXmemPageSize64k) requirements.Alignment = alignment;
+        MEM_EXTENDED_PARAMETER parameter{};
         parameter.Type = MemExtendedParameterAddressRequirements;
         parameter.Pointer = &requirements;
-        parameter_count = 1;
+        return placeholder_api().virtual_alloc2(GetCurrentProcess(), nullptr, size, host_type | MEM_RESERVE, host_prot,
+                                                &parameter, 1);
     }
-    return placeholder_api().virtual_alloc2(GetCurrentProcess(), address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                                            PAGE_NOACCESS, parameter_count ? &parameter : nullptr, parameter_count);
+    return placeholder_api().virtual_alloc2(GetCurrentProcess(), address, size, host_type, host_prot, nullptr, 0);
+}
+
+PVOID reserve_placeholder(void* address, SIZE_T size, SIZE_T alignment, ULONGLONG attributes) {
+    return alloc_with_requirements(address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, alignment,
+                                   attributes);
 }
 
 // PVOID XMemVirtualAlloc(address, size, allocationType, attributes, protect). All 23 calls of the measured title pass a
@@ -358,6 +434,8 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
     // The title's memory (src/title_va_alias.h). Never forgotten: a released range is no longer committed, which
     // the copy also checks.
     if (result) leonida::title_va_aliases().add_title_memory(reinterpret_cast<uintptr_t>(result), size);
+    if (result && !address)
+        leonida::title_texture_views::reserve(reinterpret_cast<uintptr_t>(result), size, allocation_type, protect);
     return result;
 }
 
@@ -440,31 +518,35 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
 
     if (replace) {
         const std::lock_guard lock(g_phys_mutex);
-        if (!isolate_placeholder(address, size)) return nullptr;
+        if (!isolate_placeholder(address, size)) {
+            std::fprintf(stderr, "[rt] xmem: XMemVirtualAlloc(replace) isolate_placeholder FAILED addr=%p size=0x%zx type=0x%lx err=%lu\n",
+                         address, static_cast<size_t>(size), static_cast<unsigned long>(allocation_type), GetLastError());
+            return nullptr;
+        }
         if (window) {
             // A reserve-only replacement stays a placeholder: the physical pages are mapped into it.
             record_window(address, size, host_prot);
             return address;
         }
-        return placeholder_api().virtual_alloc2(GetCurrentProcess(), address, size, host_type | MEM_RESERVE, host_prot,
-                                                nullptr, 0);
+        void* r = placeholder_api().virtual_alloc2(GetCurrentProcess(), address, size, host_type | MEM_RESERVE, host_prot,
+                                                   nullptr, 0);
+        if (!r) {
+            std::fprintf(stderr, "[rt] xmem: XMemVirtualAlloc(replace) VirtualAlloc2 FAILED addr=%p size=0x%zx type=0x%lx err=%lu\n",
+                         address, static_cast<size_t>(size), static_cast<unsigned long>(allocation_type), GetLastError());
+        }
+        return r;
     }
     if (new_placeholder || window) {
-        void* const result = reserve_placeholder(address, size, base_granularity);
+        void* const result = reserve_placeholder(address, size, base_granularity, attributes);
         if (result && window) {
             const std::lock_guard lock(g_phys_mutex);
             record_window(result, size, host_prot);
         }
         return result;
     }
-    if (page_mode == kXmemLargePages && address == nullptr) {
-        MEM_ADDRESS_REQUIREMENTS requirements{};
-        requirements.Alignment = kXmemPageSize2m;
-        MEM_EXTENDED_PARAMETER parameter{};
-        parameter.Type = MemExtendedParameterAddressRequirements;
-        parameter.Pointer = &requirements;
-        return placeholder_api().virtual_alloc2(GetCurrentProcess(), nullptr, size, host_type | MEM_RESERVE, host_prot,
-                                                &parameter, 1);
+    if (address == nullptr && placeholder_api().available()) {
+        const SIZE_T align = (page_mode == kXmemLargePages) ? kXmemPageSize2m : 0;
+        return alloc_with_requirements(nullptr, size, host_type, host_prot, align, attributes);
     }
     return VirtualAlloc(address, size, host_type, host_prot);
 }
@@ -496,6 +578,8 @@ bool map_view(uintptr_t address, const View& view) {
             return false;
         }
         g_views.emplace(base, View{count, view.section, offset, view.protect});
+        using namespace leonida::physical_texture_pages;
+        changed(base, base + size, Change::map);
         mapped += count;
     }
     return true;
@@ -519,6 +603,8 @@ bool unmap_range(uintptr_t start, uintptr_t end) {
             return false;
         }
         it = g_views.erase(it);
+        using namespace leonida::physical_texture_pages;
+        changed(base, view_end, Change::unmap);
         if (base < start) {
             View left = view;
             left.count = (start - base) / kPhysicalPageSize;
@@ -673,11 +759,17 @@ void* WINAPI XMemMapPhysicalPages(void* address, uint64_t page_count, const uint
     if (!page_array) return unmap_range(start, end) ? address : nullptr;
     const Window* const window = find_window(start, page_count * kPhysicalPageSize);
     if (!window) {
+        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages FAILED find_window addr=%p pages=%llu\n",
+                     address, static_cast<unsigned long long>(page_count));
         SetLastError(ERROR_INVALID_ADDRESS);
         return nullptr;
     }
     const DWORD protect = view_protect(*window);
-    if (!unmap_range(start, end)) return nullptr;
+    if (!unmap_range(start, end)) {
+        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages FAILED unmap_range addr=%p pages=%llu err=%lu\n",
+                     address, static_cast<unsigned long long>(page_count), GetLastError());
+        return nullptr;
+    }
     for (uint64_t i = 0; i < page_count;) {
         if (page_array[i] == 0) {
             ++i;
@@ -685,6 +777,8 @@ void* WINAPI XMemMapPhysicalPages(void* address, uint64_t page_count, const uint
         }
         const auto it = g_pages.find(page_array[i]);
         if (it == g_pages.end()) {
+            std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages FAILED bad page_id=0x%llx at i=%llu\n",
+                         static_cast<unsigned long long>(page_array[i]), static_cast<unsigned long long>(i));
             SetLastError(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
@@ -697,7 +791,12 @@ void* WINAPI XMemMapPhysicalPages(void* address, uint64_t page_count, const uint
             }
             ++view.count;
         }
-        if (!map_view(start + i * kPhysicalPageSize, view)) return nullptr;
+        if (!map_view(start + i * kPhysicalPageSize, view)) {
+            std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages FAILED map_view addr=%p count=%llu err=%lu\n",
+                         reinterpret_cast<void*>(start + i * kPhysicalPageSize),
+                         static_cast<unsigned long long>(view.count), GetLastError());
+            return nullptr;
+        }
         i += view.count;
     }
     return address;
@@ -815,7 +914,16 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
                          static_cast<unsigned long>(GetLastError()));
     }
     if (result) leonida::title_va_aliases().add_title_memory(reinterpret_cast<uintptr_t>(result), size);
+    if (result && !address)
+        leonida::title_texture_views::reserve(reinterpret_cast<uintptr_t>(result), size, allocation_type, protect);
     return result;
+}
+
+BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
+    const BOOL freed = VirtualFree(address, size, free_type);
+    if (freed && free_type == MEM_RELEASE)
+        leonida::title_texture_views::release(reinterpret_cast<uintptr_t>(address));
+    return freed;
 }
 
 }  // namespace
@@ -909,6 +1017,7 @@ HRESULT access_physical_pages(const uint64_t* page_ids, size_t page_count, uint1
             }
         }
         if (!reopen_ranges.empty()) {
+            using namespace leonida::physical_texture_pages;
             std::sort(reopen_ranges.begin(), reopen_ranges.end());
             uintptr_t cur_begin = reopen_ranges[0].first;
             uintptr_t cur_end = reopen_ranges[0].second;
@@ -916,11 +1025,13 @@ HRESULT access_physical_pages(const uint64_t* page_ids, size_t page_count, uint1
                 if (reopen_ranges[i].first <= cur_end) {
                     cur_end = (std::max)(cur_end, reopen_ranges[i].second);
                 } else {
+                    changed(cur_begin, cur_end, Change::write);
                     leonida::kernel_writes::reopen(reinterpret_cast<const void*>(cur_begin), cur_end - cur_begin);
                     cur_begin = reopen_ranges[i].first;
                     cur_end = reopen_ranges[i].second;
                 }
             }
+            changed(cur_begin, cur_end, Change::write);
             leonida::kernel_writes::reopen(reinterpret_cast<const void*>(cur_begin), cur_end - cur_begin);
         }
     }
@@ -930,19 +1041,21 @@ HRESULT access_physical_pages(const uint64_t* page_ids, size_t page_count, uint1
 
 }  // namespace rt::xmem
 
-#define TITLE_VIRTUAL_ALLOC(dll) {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)}
+#define TITLE_VIRTUAL_MEMORY(dll)                                             \
+    {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)},       \
+    {dll, "VirtualFree", reinterpret_cast<void*>(&TitleVirtualFree)}
 
 // The classic libraries and the memory api sets a title's imports name.
 SHIM_TABLE(title_memory,
-    TITLE_VIRTUAL_ALLOC("kernel32.dll"),
-    TITLE_VIRTUAL_ALLOC("kernelbase.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-0.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-1.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-2.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-3.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-4.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-5.dll"),
-    TITLE_VIRTUAL_ALLOC("api-ms-win-core-memory-l1-1-6.dll"),
+    TITLE_VIRTUAL_MEMORY("kernel32.dll"),
+    TITLE_VIRTUAL_MEMORY("kernelbase.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-0.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-1.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-2.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-3.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-4.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-5.dll"),
+    TITLE_VIRTUAL_MEMORY("api-ms-win-core-memory-l1-1-6.dll"),
 );
 
 SHIM_TABLE(xmem,

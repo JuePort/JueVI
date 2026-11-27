@@ -1,74 +1,82 @@
-// xapu.dll and chad.dll: the console's audio processing unit (APU) and audio DSP command queues. No PC has either,
-// so these give the title connections whose calls succeed, a zeroed shared buffer, a result for each stream open and
-// close, and zeroed DSP status: the audio the APU would render stays silent, and nothing the title submits is processed.
-//
-// Read from the executable's call sites (counts in docs/runtime_imports.md), statically, never run:
-//   XApuConnect(block24*, out16*, handle*)    1 site; success is SUCCEEDED(hr). The first qword of the 16-byte
-//                                             output is read later as the base of a CPU-visible buffer: per-stream
-//                                             input at base + slot * 0x280 and output at base + 0x14000 +
-//                                             slot * 0x1E00. The first argument is a 24-byte global of the title
-//                                             that other title code also addresses; whether it is an input or an
-//                                             output is not known, so it is left untouched.
-//   XApuEnqueueCommand(handle, cmd*, 0)       4 sites; the return value is never read. cmd's first dword is a type
-//                                             (1, 2 and 3 seen), the second a stream slot.
-//   XApuGetResultCount(handle, 0)             1 site; 0 skips the loop that dequeues.
-//   XApuDequeueResult(handle, out*)           1 site, called count times into a zeroed 0x50-byte local; a negative
-//                                             HRESULT skips that result. The loop reads a type at +0, a stream slot
-//                                             at +4 and a dword at +0x34. Its per-slot state machine takes a type 1
-//                                             result as "opened" and returns the slot to the title's free list only
-//                                             on a type 2 result, after the title enqueued a type 2 command.
-//   XApuDisconnect(handle, 0x20)              1 site; the return value is never read. The constant second
-//                                             argument is not declared here: nothing reads it.
-//   XDspConnectWithMaximumStreamLimit(buffer, u32, u32, 0x80, 1, handle*)   1 site; success is a return of 0. The
-//                                             buffer comes from the title's XMemAlloc and stays the title's.
-//   XDspActivate(handle, desc*, out*, out*)   1 site; success is a return of 0, else the caller returns -1. The two
-//                                             outputs are fields of the caller's object. The title later reads
-//                                             dwords at +4 and +0xc through one of them with no null check, and
-//                                             passes the other to XDspSubmitCommand.
-//   XDspSubmitCommand(stream, cmd*, id*)      1 site; success is a return of 0. The title zeroes *id before the call
-//                                             and afterwards waits until the status dword at +0xc is 0 and the one
-//                                             at +4 equals *id.
-//   XDspDeactivate, XDspDisconnect            1 site each, tail calls: the caller returns what they return.
-//
-// HYPOTHESIS: the shared buffer is 0x14000 + 128 * 0x1E00 bytes. 128 slots is what fits 0x14000 at the 0x280 input
-// stride, and the DSP connect passes 0x80 as its stream limit; no call site shows a bound. The 16-byte output is
-// written as {base, size}; only the base is measured.
-// HYPOTHESIS: a type 1 (open) or type 2 (close) command produces one result of the same type for the same slot; the
-// title's state machine fits that, the console is not measured. Without the close result the title's 256 stream ids
-// run out. Only the two dwords are written; other command types are accepted with S_OK and produce no result.
-// HYPOTHESIS: XDspActivate's outputs point at zeroed memory owned by the connection. XDspSubmitCommand leaves *id at
-// the title's 0, so the zeroed status reads as "command 0 done, no error" and the title does not wait.
+// xapu.dll gives the title a shared packet/PCM buffer and a command-result queue. The Opus decoder runs on the
+// caller's CPU. The title reads the completed PCM and owns mixing and playback. chad.dll's DSP connection still
+// supplies status and stream memory; its processing commands are unmeasured.
 #include <windows.h>
 #include <intrin.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <new>
 #include <set>
 #include <string>
+#include <vector>
+
+#ifdef LEONIDA_XAPU_OPUS
+#include <opus.h>
+#endif
 
 #include "shims.h"
 #include "startup_trace.h"
+#include "xapu_abi.h"
 
 namespace {
 
-constexpr size_t kApuBufferSize = 0x14000 + 128 * 0x1E00;
+using namespace rt::xapu;
 
-// shortcut: results past this cap are dropped (each leaks one stream id); raise it if a title that never dequeues
-// must still work.
-constexpr size_t kMaxResults = 4096;
+constexpr unsigned kMaxStreams = 512;
+constexpr unsigned kMaxCommandsPerStream = 16;
+constexpr unsigned kMaxSharedBytes = 64u << 20;
+constexpr HRESULT kNoResults = static_cast<HRESULT>(0x8ac81001u);
+constexpr HRESULT kQueueFull = static_cast<HRESULT>(0x8ac81000u);
+constexpr HRESULT kInvalidCommand = static_cast<HRESULT>(0x8ac81002u);
+constexpr HRESULT kInvalidStream = static_cast<HRESULT>(0x8ac81003u);
+constexpr HRESULT kAlreadyActive = static_cast<HRESULT>(0x8ac81005u);
+#ifdef LEONIDA_XAPU_OPUS
+constexpr int kMaxOpusFrames = 5760;  // 120 ms at 48 kHz
+constexpr HRESULT kBadPacket = static_cast<HRESULT>(0x8ac81008u);
+#endif
 
-struct ApuResult {
-    uint32_t type;
-    uint32_t slot;
+struct Stream {
+    unsigned queued = 0;
+    unsigned channels = 0;
+#ifdef LEONIDA_XAPU_OPUS
+    OpusDecoder* decoder = nullptr;
+    ~Stream() { if (decoder) opus_decoder_destroy(decoder); }
+    Stream() = default;
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
+#endif
 };
 
 struct ApuConnection {
-    void* buffer;
+    const ConnectParams params;
+    void* buffer = nullptr;
+    HANDLE event = nullptr;
     std::mutex mutex;
-    std::deque<ApuResult> results;
+    std::vector<Stream> streams;
+    std::deque<Result> results;
+    uint32_t enqueued = 0, dequeued = 0;
+#ifdef LEONIDA_XAPU_OPUS
+    std::array<float, kMaxOpusFrames * 2> pcm;
+    uint64_t decoded = 0;
+#endif
+
+    explicit ApuConnection(const ConnectParams& config) : params(config), streams(config.streams) {}
+    ~ApuConnection() {
+        if (event) CloseHandle(event);
+        if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+    }
+
+    bool contains(const void* pointer, size_t size) const {
+        const auto p = reinterpret_cast<uintptr_t>(pointer), base = reinterpret_cast<uintptr_t>(buffer);
+        if (p < base || p - base > params.memory_bytes) return false;
+        return size <= params.memory_bytes - (p - base);
+    }
 };
 
 struct DspConnection {
@@ -92,24 +100,35 @@ void note(const char* api, uint64_t value, const void* caller) {
                            rt::startup_trace::quote(rt::startup_trace::where(reinterpret_cast<uint64_t>(caller))));
 }
 
-HRESULT __stdcall XApuConnect(void* block24, void* out16, void** handle) {
+HRESULT __stdcall XApuConnect(const ConnectParams* config, ConnectInfo* info, void** handle) {
     note("XApuConnect", 0, _ReturnAddress());
     if (!handle) return E_INVALIDARG;
     *handle = nullptr;
-    void* buffer = VirtualAlloc(nullptr, kApuBufferSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);  // zeroed
-    if (!buffer) return E_OUTOFMEMORY;
-    auto* c = new (std::nothrow) ApuConnection;  // a throwing new would unwind into the title
-    if (!c) {
-        VirtualFree(buffer, 0, MEM_RELEASE);
+    if (!config || !info) return E_INVALIDARG;
+    *info = {};
+    if (config->process != decode_opus) return E_NOTIMPL;
+    if (!config->streams || config->streams > kMaxStreams || !config->commands_per_stream ||
+        config->commands_per_stream > kMaxCommandsPerStream ||
+        !config->memory_bytes || config->memory_bytes > kMaxSharedBytes)
+        return E_INVALIDARG;
+
+    ApuConnection* c = nullptr;
+    try {
+        c = new ApuConnection(*config);
+    } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     }
-    c->buffer = buffer;
-    *handle = c;
-    (void)block24;
-    if (out16) {
-        const uint64_t info[2] = {reinterpret_cast<uint64_t>(buffer), kApuBufferSize};
-        std::memcpy(out16, info, sizeof info);
+    c->buffer = VirtualAlloc(nullptr, config->memory_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (c->buffer && (config->options & result_event)) c->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!c->buffer || ((config->options & result_event) && !c->event)) {
+        delete c;
+        return E_OUTOFMEMORY;
     }
+    *info = {c->buffer, c->event};
+    *handle = c;
+    std::fprintf(stderr, "[rt] xapu: Opus connection streams=%u commands_per_stream=%u bytes=%u frames=%u options=0x%x\n",
+                 config->streams, config->commands_per_stream, config->memory_bytes, config->frames_per_output,
+                 config->options);
     return S_OK;
 }
 
@@ -117,42 +136,130 @@ HRESULT __stdcall XApuDisconnect(void* handle) {
     note("XApuDisconnect", 0, _ReturnAddress());
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c) return E_INVALIDARG;
-    VirtualFree(c->buffer, 0, MEM_RELEASE);
     delete c;
     return S_OK;
 }
 
-HRESULT __stdcall XApuEnqueueCommand(void* handle, const uint32_t* command, uint64_t flags) {
-    note("XApuEnqueueCommand", command ? command[0] : ~0ull, _ReturnAddress());
-    (void)flags;
+HRESULT activate_stream(Stream& stream, unsigned channels) {
+    if (stream.channels) return kAlreadyActive;
+    if (channels != 1 && channels != 2) return E_INVALIDARG;
+#ifdef LEONIDA_XAPU_OPUS
+    int error = OPUS_OK;
+    stream.decoder = opus_decoder_create(48000, static_cast<int>(channels), &error);
+    if (!stream.decoder) return error == OPUS_ALLOC_FAIL ? E_OUTOFMEMORY : E_FAIL;
+    stream.channels = channels;
+    return S_OK;
+#else
+    return E_NOTIMPL;
+#endif
+}
+
+HRESULT decode_packet(ApuConnection& c, const Stream& stream, const ProcessCommand& command, Result& result) {
+    result.input = command.input;
+    result.input_bytes = command.input_bytes;
+    result.output = command.output;
+    if (!command.input_bytes || !command.output_capacity ||
+        !c.contains(command.input, command.input_bytes) || !c.contains(command.output, command.output_capacity))
+        return E_INVALIDARG;
+    if (!stream.channels) return kInvalidStream;
+#ifdef LEONIDA_XAPU_OPUS
+    const int decoded = opus_decode_float(stream.decoder, command.input, static_cast<opus_int32>(command.input_bytes),
+                                          c.pcm.data(), kMaxOpusFrames, 0);
+    if (decoded < 0) return kBadPacket;
+    const unsigned first = std::min(command.first_frame, static_cast<unsigned>(decoded));
+    const unsigned wanted = command.frame_count ? command.frame_count : c.params.frames_per_output;
+    const unsigned capacity = command.output_capacity / (stream.channels * sizeof(float));
+    unsigned frames = std::min(static_cast<unsigned>(decoded) - first, capacity);
+    if (wanted) frames = std::min(frames, wanted);
+    const float* samples = c.pcm.data() + first * stream.channels;
+    const size_t bytes = frames * stream.channels * sizeof(float);
+    // Some destinations are unaligned. Copy each sample by bytes when separating stereo channels.
+    if ((c.params.options & planar_output) && stream.channels == 2) {
+        for (unsigned i = 0; i < frames; ++i) {
+            std::memcpy(command.output + i * sizeof(float), samples + 2 * i, sizeof(float));
+            std::memcpy(command.output + (frames + i) * sizeof(float), samples + 2 * i + 1, sizeof(float));
+        }
+    } else {
+        std::memcpy(command.output, samples, bytes);
+    }
+    result.frames = frames;
+    result.output_bytes = static_cast<uint32_t>(bytes);
+    result.state = frames ? 3 : 2;  // output ready and/or more input wanted
+    if (++c.decoded == 1 || c.decoded % 1000 == 0)
+        std::fprintf(stderr, "[rt] xapu: decoded Opus packets=%llu last_frames=%u channels=%u\n",
+                     static_cast<unsigned long long>(c.decoded), frames, stream.channels);
+    return S_OK;
+#else
+    return E_NOTIMPL;
+#endif
+}
+
+HRESULT __stdcall XApuEnqueueCommand(void* handle, const Command* command, uint32_t* total) {
+    note("XApuEnqueueCommand", command ? command->type : ~0ull, _ReturnAddress());
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c || !command) return E_INVALIDARG;
-    if (command[0] == 1 || command[0] == 2) {
-        try {
-            const std::lock_guard lock(c->mutex);
-            if (c->results.size() < kMaxResults) c->results.push_back({command[0], command[1]});
-        } catch (...) {  // out of memory: the result is lost, nothing may unwind into the title
-        }
+    const Command id = *command;
+    if (id.type < Activate || id.type > Reset) return kInvalidCommand;
+    const std::lock_guard lock(c->mutex);
+    if (id.stream >= c->streams.size()) return kInvalidStream;
+    Stream& stream = c->streams[id.stream];
+    if (stream.queued >= c->params.commands_per_stream) return kQueueFull;
+    try {
+        c->results.emplace_back();  // reserve the result before modifying the decoder's state
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
+    Result& result = c->results.back();
+    result.id = id;
+    result.pitch = 1.0f;
+    switch (id.type) {
+    case Activate:
+        result.error = activate_stream(stream, reinterpret_cast<const ActivateCommand*>(command)->channels);
+        break;
+    case Deactivate:
+#ifdef LEONIDA_XAPU_OPUS
+        if (stream.decoder) opus_decoder_destroy(stream.decoder);
+        stream.decoder = nullptr;
+#endif
+        stream.channels = 0;
+        break;
+    case Process:
+        result.error = decode_packet(*c, stream, *reinterpret_cast<const ProcessCommand*>(command), result);
+        break;
+    case Reset:
+#ifdef LEONIDA_XAPU_OPUS
+        if (stream.decoder && opus_decoder_ctl(stream.decoder, OPUS_RESET_STATE) != OPUS_OK) result.error = E_FAIL;
+#endif
+        break;
+    case Notify:
+        break;
+    }
+    ++stream.queued;
+    ++c->enqueued;
+    if (total) *total = c->enqueued;
+    if ((id.options & signal_result) && c->event) SetEvent(c->event);
     return S_OK;
 }
 
-uint32_t __stdcall XApuGetResultCount(void* handle, uint64_t flags) {
+uint32_t __stdcall XApuGetResultCount(void* handle, uint32_t* total) {
     note("XApuGetResultCount", 0, _ReturnAddress());
-    (void)flags;
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c) return 0;
     const std::lock_guard lock(c->mutex);
+    if (total) *total = c->dequeued;
     return static_cast<uint32_t>(c->results.size());
 }
 
-HRESULT __stdcall XApuDequeueResult(void* handle, void* result) {
+HRESULT __stdcall XApuDequeueResult(void* handle, Result* result) {
     note("XApuDequeueResult", 0, _ReturnAddress());
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c || !result) return E_INVALIDARG;
     const std::lock_guard lock(c->mutex);
-    if (c->results.empty()) return E_FAIL;
-    std::memcpy(result, &c->results.front(), sizeof(ApuResult));  // the rest stays as the caller zeroed it
+    if (c->results.empty()) return kNoResults;
+    const Result& entry = c->results.front();
+    --c->streams[entry.id.stream].queued;
+    ++c->dequeued;
+    std::memcpy(result, &entry, sizeof(entry));
     c->results.pop_front();
     return S_OK;
 }

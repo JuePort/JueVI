@@ -22,7 +22,9 @@
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_xs_device.h"
+#include "../src/gfx10_layout.h"
 #include "../src/shader_library.h"
+#include "../src/title_page_watch.h"
 
 #include <algorithm>
 #include <array>
@@ -447,6 +449,41 @@ int main() {
         EXPECT(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
         std::memcpy(pixels.data(), mapped, pixels.size());
 
+        // Give the image no resident pages at creation, then make them visible before the next submission.
+        constexpr SIZE_T page_size = leonida::title_page_aliases::kPageSize;
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, page_size, MEM_RESERVE, PAGE_READWRITE));
+        EXPECT(page != nullptr);
+        void* gpu_view = VirtualAlloc(nullptr, page_size, MEM_RESERVE, PAGE_NOACCESS);
+        EXPECT(gpu_view != nullptr);
+        namespace title_views = leonida::title_texture_views;
+        constexpr DWORD console_reserve = 0x20400000 | MEM_RESERVE;
+        const auto page_address = reinterpret_cast<std::uintptr_t>(page);
+        const auto gpu_address = reinterpret_cast<std::uintptr_t>(gpu_view);
+        title_views::reserve(page_address, page_size, console_reserve, PAGE_READWRITE);
+        title_views::reserve(gpu_address, page_size, console_reserve, 0x800 | PAGE_NOACCESS);
+        D3D12_RESOURCE_DESC streamed_desc{};
+        streamed_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        streamed_desc.Width = streamed_desc.Height = size;
+        streamed_desc.DepthOrArraySize = streamed_desc.MipLevels = 1;
+        streamed_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        streamed_desc.SampleDesc.Count = 1;
+        streamed_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105);
+        Ref<ID3D12Resource> streamed, mirrored;
+        EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(
+            inner, page, streamed_desc, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, IID_PPV_ARGS(&streamed.p))));
+        EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(
+            inner, gpu_view, streamed_desc, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, IID_PPV_ARGS(&mirrored.p))));
+        EXPECT(VirtualAlloc(page, page_size, MEM_COMMIT, PAGE_READWRITE) == page);
+        leonida::gfx10::PlaneLayout tiled{};
+        EXPECT(leonida::gfx10::build_plane_layout(leonida::gfx10::kDim2D, size, size, 1, 1, 4, 1, 1, 5, tiled));
+        EXPECT(tiled.size <= page_size);
+        std::vector<std::uint8_t> expected_stream(size * size * 4);
+        for (size_t i = 0; i < expected_stream.size(); ++i) expected_stream[i] = static_cast<uint8_t>(i * 31 + i / 257);
+        EXPECT(tiled.copy_subresource(false, expected_stream.data(), page, 0, 0, size * 4, size * size * 4) ==
+               leonida::gfx10::CopyStatus::ok);
+        namespace physical = leonida::physical_texture_pages;
+        physical::changed(page_address, page_address + page_size, physical::Change::map);
+
         // Second pass on the same target, cleared blue again: the full-screen triangle (yellow, red tint: red)
         // through a viewport on the bottom-right quadrant, with no vertex buffer in its pipeline.
         EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, pso.p)));
@@ -473,6 +510,20 @@ int main() {
         EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::success);
         EXPECT(SUCCEEDED(queue->Signal(fence.p, 2)) && SUCCEEDED(fence->SetEventOnCompletion(2, nullptr)));
         std::memcpy(second_pixels.data(), mapped, second_pixels.size());
+        std::vector<std::uint8_t> streamed_pixels(expected_stream.size());
+        EXPECT(SUCCEEDED(streamed->ReadFromSubresource(streamed_pixels.data(), size * 4, 0, 0, nullptr)));
+        EXPECT(streamed_pixels == expected_stream);
+        std::fill(streamed_pixels.begin(), streamed_pixels.end(), 0);
+        EXPECT(SUCCEEDED(mirrored->ReadFromSubresource(streamed_pixels.data(), size * 4, 0, 0, nullptr)));
+        EXPECT(streamed_pixels == expected_stream);
+        std::printf("title texture mapped after creation uploaded before draw\n");
+        mirrored.reset();
+        streamed.reset();
+        title_views::release(page_address);
+        EXPECT(title_views::cpu_address(gpu_address, page_size) == 0);
+        physical::changed(page_address, page_address + page_size, physical::Change::unmap);
+        EXPECT(VirtualFree(page, 0, MEM_RELEASE));
+        EXPECT(VirtualFree(gpu_view, 0, MEM_RELEASE));
 
         // Logic-op pass on its own R8G8B8A8_UINT target: D3D12 applies logic ops to UINT formats only. Cleared to
         // (0,0,255,255); the red quad (255,0,0,255) XORed into the top-left quadrant gives (255,0,255,0) there.

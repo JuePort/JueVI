@@ -1810,6 +1810,8 @@ class Gen:
                 self.uses_active = True
             elif dst["k"] == "special" and dst["t"] in ("vcc", "vcc_lo"):
                 self.emit(f"OpStore %vcc {r}")
+            elif dst["k"] == "special" and dst["t"] == "vcc_hi" and not self.wave64:
+                self.emit(f"OpStore %vcc_hi {r}")
             elif dst["k"] == "sgpr":
                 self.mask_dst(dst, r)
             else:
@@ -1868,6 +1870,8 @@ class Gen:
             self.uses_active = True
         elif dst["k"] == "special" and dst["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {r}")
+        elif dst["k"] == "special" and dst["t"] == "vcc_hi" and not self.wave64:
+            self.emit(f"OpStore %vcc_hi {r}")
         elif dst["k"] == "sgpr":
             self.mask_dst(dst, r)
         else:
@@ -4392,7 +4396,8 @@ class Gen:
                 raise Unsupported(op + " operands")
             if len(a) == 3:
                 d = a[0]
-                if not (d["k"] == "sgpr" or (d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"))):
+                if not (d["k"] == "sgpr" or (d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"))
+                        or (d["k"] == "special" and d["t"] == "vcc_hi" and not self.wave64)):
                     raise Unsupported(op + " destination")
         src0, mask_op = a[-2], a[-1]
         if mask_op.get("n", 1) != 1 or mask_op.get("abs") or mask_op.get("neg"):
@@ -5694,6 +5699,8 @@ class Gen:
 
     def mask_half(self, a):
         """For a 32-bit lane-mask operand in wave64, return 'lo' (lanes 0-31), 'hi' (lanes 32-63), or None."""
+        if not self.wave64:
+            return None
         if a["k"] == "special":
             t = a.get("t", "")
             if t in ("exec_lo", "vcc_lo"):
@@ -5746,7 +5753,7 @@ class Gen:
         if a["k"] == "special":
             t = a.get("t", "")
             return t.startswith("exec") or (t in ("vcc", "vcc_lo") and "vcc" in self.cur_masks) or \
-                (t == "vcc_hi" and self.wave64 and "vcc" in self.cur_masks)
+                (t == "vcc_hi" and (("vcc" in self.cur_masks) if self.wave64 else ("vcc_hi" in self.cur_masks)))
         if a["k"] == "sgpr":
             n = a.get("n", 1)
             if n == 2:
@@ -5784,6 +5791,8 @@ class Gen:
             elif a["k"] == "sgpr":
                 toks = tuple(self.x_tok.get(("sgpr", a["r"] + i), ("start", a["r"] + i)) for i in range(a.get("n", 1)))
                 key = ("v", self.x_gen, toks)
+            elif a["k"] == "special" and a["t"] == "vcc_hi" and not self.wave64:
+                key = ("v", self.x_gen, self.x_tok.get("%vcc_hi", ("start", "vcc_hi")))
             elif a["k"] == "special" and a["t"] in ("vcc", "vcc_lo", "vcc_hi"):
                 key = ("v", self.x_gen, self.x_tok.get("%vcc", ("start", "vcc")))
             if key in self.x_mcache:
@@ -6004,6 +6013,19 @@ class Gen:
             return r
         if a["k"] == "special" and a["t"] == "null":
             return self.cu(0)
+        if a["k"] == "special" and a["t"] == "vcc_hi" and not self.wave64:
+            v = self.tmp()
+            self.emit(f"{v} = OpLoad %uint %vcc_hi")
+            if "vcc_hi" in self.cur_masks:
+                return v
+            # Plain-data vcc_hi in wave32 used as a 32-bit lane bitmask: extract this lane's bit.
+            lane = self.wave_lane()
+            sh, shr, bit, r = (self.tmp() for _ in range(4))
+            self.emit(f"{sh} = OpBitwiseAnd %uint {lane} {self.cu(31)}")
+            self.emit(f"{shr} = OpShiftRightLogical %uint {v} {sh}")
+            self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
+            self.emit(f"{r} = OpSelect %uint {self.tmp_bool_nz(bit)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
+            return r
         if a["k"] == "special" and a["t"] in ("vcc", "vcc_lo", "vcc_hi"):
             v = self.tmp()
             self.emit(f"{v} = OpLoad %uint %vcc")
@@ -6035,7 +6057,11 @@ class Gen:
 
     def is_mask_op(self, x):
         return self.holds_lane_mask(x) or (
-            x["k"] == "special" and x.get("t", "").startswith(("exec", "vcc"))
+            x["k"] == "special" and (
+                x.get("t", "").startswith("exec") or
+                x.get("t", "") in ("vcc", "vcc_lo") or
+                (x.get("t", "") == "vcc_hi" and self.wave64)
+            )
         )
 
     def f64_source_words(self, src: dict, op: str) -> tuple[str, str]:
@@ -6107,6 +6133,8 @@ class Gen:
                 self.store_reg("sgpr", d["r"] + 1, v)
         elif d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {v}")
+        elif d["k"] == "special" and d["t"] == "vcc_hi" and not self.wave64:
+            self.emit(f"OpStore %vcc_hi {v}")
         else:
             raise Unsupported("mask destination")
 

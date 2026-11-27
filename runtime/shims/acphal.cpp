@@ -132,25 +132,60 @@ struct ShapeContexts {
 };
 static_assert(offsetof(ShapeContexts, contexts) + 4 * sizeof(void*) == 0x38, "fifth pointer is read at +0x38");
 void* g_shape[kShapeTypes] = {};
+void* g_shape_guard_base[kShapeTypes] = {};
+
+bool acphal_guard_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("LEONIDA_XMEM_GUARD");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return enabled;
+}
 
 HRESULT AcpHalAllocateShapeContexts(ShapeContexts* s) {
     if (!s) return kEPointer;
     std::lock_guard lock(g_mutex);
     for (int i = 0; i < kShapeTypes; ++i) {
-        _aligned_free(g_shape[i]);
-        g_shape[i] = s->count[i] ? _aligned_malloc(s->count[i] * kShapeContextSize, 64) : nullptr;
-        if (s->count[i] && !g_shape[i]) return kEOutOfMemory;
-        if (g_shape[i]) std::memset(g_shape[i], 0, s->count[i] * kShapeContextSize);
-        if (s->count[i]) s->contexts[i] = g_shape[i];  // a zero count leaves its pointer alone: only +0x38 is measured
+        if (g_shape_guard_base[i]) {
+            VirtualFree(g_shape_guard_base[i], 0, MEM_RELEASE);
+            g_shape_guard_base[i] = nullptr;
+        } else {
+            _aligned_free(g_shape[i]);
+        }
+        g_shape[i] = nullptr;
+        if (s->count[i]) {
+            const size_t bytes = s->count[i] * kShapeContextSize;
+            if (acphal_guard_enabled()) {
+                constexpr size_t kPage = 4096;
+                const size_t data_pages = (bytes + kPage - 1) / kPage;
+                auto* base = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, (data_pages + 1) * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                if (!base) return kEOutOfMemory;
+                DWORD old_prot = 0;
+                VirtualProtect(base + data_pages * kPage, kPage, PAGE_NOACCESS, &old_prot);
+                g_shape_guard_base[i] = base;
+                g_shape[i] = base + data_pages * kPage - bytes;
+            } else {
+                g_shape[i] = _aligned_malloc(bytes, 64);
+                if (!g_shape[i]) return kEOutOfMemory;
+                std::memset(g_shape[i], 0, bytes);
+            }
+            s->contexts[i] = g_shape[i];  // a zero count leaves its pointer alone: only +0x38 is measured
+        }
     }
     return S_OK;
 }
 
 HRESULT AcpHalReleaseShapeContexts() {
     std::lock_guard lock(g_mutex);
-    for (void*& p : g_shape) {
-        _aligned_free(p);
-        p = nullptr;
+    for (int i = 0; i < kShapeTypes; ++i) {
+        if (g_shape_guard_base[i]) {
+            VirtualFree(g_shape_guard_base[i], 0, MEM_RELEASE);
+            g_shape_guard_base[i] = nullptr;
+        } else {
+            _aligned_free(g_shape[i]);
+        }
+        g_shape[i] = nullptr;
     }
     return S_OK;
 }

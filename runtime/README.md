@@ -229,8 +229,13 @@ Current limits, by design:
   (`shims/dstorage.cpp`, declarations in `shims/dstorage_xs_abi.h`). Files open through the `GAME:` mapping and the
   overlay; each queue reads file or memory ranges into memory in order on its own worker thread, inflating zlib
   requests (RFC 1950, `src/shader_library.h`'s inflater), and reports through status arrays, `ID3D12Fence` signals
-  and events. BCPack, swizzle and physical-page requests are not done yet.
+  and events. BC1 and BC5 use the CPU BCPack decoder. Requests can write to XMem physical pages.
   See [docs/directstorage.md](../docs/directstorage.md) for the ABI evidence and what is unverified.
+
+- `xapu.dll` — the title's Opus command queue. Build with a CMake package providing `Opus::opus` (`Opus_DIR`), or
+  pass `-DLEONIDA_OPUS_SOURCE_DIR=<libopus source directory>` to link a local copy. The title receives decoded
+  float PCM and its real frame count through XApu's shared buffer and completion queue. Builds without libopus
+  report `E_NOTIMPL` on stream activation. `xapu_chad_test` checks the path with a synthetic tone.
 
 - `gameinput.dll` / `xgameruntime.dll` — `GameInputCreate`: the v0 GameInput API for gamepads on SDL3
   (`shims/gameinput.cpp`), so any controller SDL supports works, with rumble, Xbox trigger rumble, force feedback

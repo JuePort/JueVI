@@ -148,6 +148,19 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
 
     // All planes carry the token of one frame.
     const std::uint64_t token = planes[0].Token;
+    static const bool heap_validate_enabled = [] {
+        const char* v = std::getenv("LEONIDA_HEAP_VALIDATE");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    static bool heap_validate_failed = false;
+    if (heap_validate_enabled && !heap_validate_failed && (presents_ % 10) == 0) {
+        if (!::HeapValidate(::GetProcessHeap(), 0, nullptr)) {
+            heap_validate_failed = true;
+            std::fprintf(stderr, "[rt] diag: HeapValidate(GetProcessHeap) FAILED at PresentX #%llu\n",
+                         static_cast<unsigned long long>(presents_ + 1));
+            std::fflush(stderr);
+        }
+    }
     if (presents_ < 5 || (presents_ % 300) == 0) {
         ID3D12Resource* r0 = (planes[0].ResourceCount > 0 && planes[0].ppResources) ? planes[0].ppResources[0] : nullptr;
         D3D12_RESOURCE_DESC rd{};

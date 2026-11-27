@@ -259,6 +259,22 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(xapu_chad_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xapu_chad_test PRIVATE /OPT:NOREF)
 
+  # XApu decodes the title's Opus packets into its own PCM buffers.
+  set(LEONIDA_OPUS_SOURCE_DIR "" CACHE PATH "Use a local libopus source tree for XApu audio")
+  if(LEONIDA_OPUS_SOURCE_DIR)
+    add_subdirectory("${LEONIDA_OPUS_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+  else()
+    find_package(Opus CONFIG QUIET)
+  endif()
+  if(TARGET Opus::opus)
+    foreach(_apu_target gta6rt xapu_chad_test)
+      target_link_libraries(${_apu_target} PRIVATE Opus::opus)
+      target_compile_definitions(${_apu_target} PRIVATE LEONIDA_XAPU_OPUS)
+    endforeach()
+  else()
+    message(STATUS "XApu Opus decoding needs Opus_DIR or LEONIDA_OPUS_SOURCE_DIR")
+  endif()
+
   # The process shim's command line: GetCommandLineW must parse (CommandLineToArgvW) back to its __wargv.
   add_executable(process_cmdline_test
     test/process_cmdline_test.cpp
@@ -307,6 +323,27 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(dstorage_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(dstorage_test PRIVATE /OPT:NOREF)
   target_link_libraries(dstorage_test PRIVATE psapi)
+
+  # Build the local GPL VIctory codec, including the user's own copy of its format tables.
+  set(LEONIDA_BCPACK_REFERENCE_SOURCE_DIR "" CACHE PATH "Local VIctory victory-formats/src directory for BCPack")
+  if(LEONIDA_BCPACK_REFERENCE_SOURCE_DIR)
+    find_program(LEONIDA_RUSTC rustc REQUIRED)
+    set(_bcpack_rs "${CMAKE_CURRENT_BINARY_DIR}/bcpack_reference.rs")
+    set(_bcpack_lib "${CMAKE_CURRENT_BINARY_DIR}/bcpack_reference.lib")
+    configure_file(src/bcpack_reference.rs.in "${_bcpack_rs}" @ONLY)
+    add_custom_command(OUTPUT "${_bcpack_lib}"
+      COMMAND "${LEONIDA_RUSTC}" --edition=2024 --crate-type=staticlib --target=x86_64-pc-windows-msvc
+              -C opt-level=3 -o "${_bcpack_lib}" "${_bcpack_rs}"
+      DEPENDS "${_bcpack_rs}" "${LEONIDA_BCPACK_REFERENCE_SOURCE_DIR}/bcpack.rs"
+              "${LEONIDA_BCPACK_REFERENCE_SOURCE_DIR}/bcpack-tables.bin"
+      VERBATIM)
+    add_custom_target(bcpack_reference DEPENDS "${_bcpack_lib}")
+    foreach(_dstorage_target gta6rt dstorage_test)
+      add_dependencies(${_dstorage_target} bcpack_reference)
+      target_compile_definitions(${_dstorage_target} PRIVATE LEONIDA_BCPACK_REFERENCE)
+      target_link_libraries(${_dstorage_target} PRIVATE "${_bcpack_lib}" bcrypt ntdll userenv ws2_32)
+    endforeach()
+  endif()
 
   # Offline WinHTTP for mapped images (the package's XCurl.dll and libHttpClient.GDK.dll); no network is touched.
   add_executable(winhttp_offline_test

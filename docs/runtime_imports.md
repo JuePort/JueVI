@@ -182,23 +182,24 @@ The seven `xmem.dll` imports are served now (see the `xmem.dll` notes above), so
 again at detach (reason 0), and there is no `exception`, `error` or `unimplemented_call` event. So none of the 30
 unimplemented imports is reached by the TLS callbacks or the `DllMain`s.
 
-The executable's audio imports `xapu.dll` (`XApuConnect`, `XApuDequeueResult`, `XApuDisconnect`,
-`XApuEnqueueCommand`, `XApuGetResultCount`) and `chad.dll` (`XDspActivate`, `XDspConnectWithMaximumStreamLimit`,
-`XDspDeactivate`, `XDspDisconnect`, `XDspSubmitCommand`) are served by `runtime/shims/xapu_chad.cpp`. The shapes were
-read statically from the executable's call sites: one each, four for `XApuEnqueueCommand`. Both connects succeed with
-a handle; the APU connect also returns a zeroed shared buffer the title writes stream input to and reads output from.
-Commands are accepted and not processed, so the audio stays silent. A stream open (type 1) and a stream close
-(type 2) each queue one result of the same type and slot, because the title frees a stream id only when the close
-result arrives. `XDspActivate` writes its two outputs as pointers to zeroed memory, which the title reads as "command
-done" after each `XDspSubmitCommand`. `XApuConnect` leaves its first argument, a global of the title, untouched. The
-buffer size (128 stream slots), the two results and the zeroed DSP status are hypotheses, explained in the file.
-`xapu_chad_test` calls all ten in those shapes. With `--trace`, the first call of each, and the first command of each type, is an
-`audio_queue` event.
-The table above was measured before this shim and still lists these ten as unimplemented; they are served now. The call shapes agree with `docs/audio_hal_exe_calls.md`, which was measured with `tools/import_call_sites.py`.
+The executable's decoder imports in `xapu.dll` and the DSP imports in `chad.dll` are served by
+`runtime/shims/xapu_chad.cpp`. The packed XApu command and result layouts are in `runtime/shims/xapu_abi.h`. The title
+opens a connection with a stream limit and a shared buffer size. Command 1 activates a mono or stereo Opus decoder,
+command 3 decodes one packet at 48 kHz and command 2 releases the stream. The shim writes float PCM into the title's
+buffer with the requested starting frame and output limit, then queues a result with the actual frame and byte counts.
+The 1.0.2.1 title reads the byte count at result offset `0x34` when it consumes the PCM for mixing and playback.
+`XDspActivate` returns the status and stream memory used by the DSP shim. `xapu_chad_test` encodes a synthetic
+tone and checks the decoded bytes, result order and buffer bounds.
+With `--trace`, the first call of each function and the first command of each type are `audio_queue` events.
+The table above predates these shims. See [Audio HAL call sites](audio_hal_exe_calls.md) for the import census.
 
-What this does not show: `--run` has not been run, so the entry point has not been called and no import is known to be
-reached on the way to the first frame. A bound import is not a working one (the binding only says a function with
-that name exists), and an unimplemented import stops the run only if the title calls it
+The 1.0.2.1 introduction registers its own `BinkSetSoundSystem` callback. A live Wine trace observed runs of
+zero-valued PCM in the Bink unlock callback before the title submitted the mix to `ISpatialAudioObjectRenderStream`.
+A synthetic tone through the same spatial output played continuously. The source of those silent Bink blocks
+remains open.
+
+The dry run above checks import binding, and `--init` runs the attach and detach callbacks. The entry point runs in
+`--run`; an unimplemented import stops execution if the title calls it
 ([When an unimplemented import is called](#when-an-unimplemented-import-is-called)). The executable imports 25
 functions from `ws2_32.dll` (23 by ordinal, plus `getaddrinfo` and `freeaddrinfo`) and the loader binds them to the
 host's, so a `--run` can open real sockets: run it with the network off. `winhttp.dll` is served by the offline shim,

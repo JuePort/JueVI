@@ -18,6 +18,7 @@
 #include "dstorage_xs_abi.h"
 #include "file_system.h"
 #include "shims.h"
+#include "../src/title_page_watch.h"
 
 using namespace dsx;
 namespace fs = std::filesystem;
@@ -403,8 +404,8 @@ void test_reads_and_errors(Env& env) {
         r.Options.ZlibDecompress = 1;
         cases.push_back({r, E_DSTORAGE_INVALID_DESTINATION_SIZE, "zlib with DestinationSize equal to SourceSize"});
         r = file_request(b, 0, few.data(), 8);
-        r.Options.BcpackMode = DSTORAGE_BCPACK_MODE_BC1;
-        cases.push_back({r, E_NOTIMPL, "BCPack is not implemented yet"});
+        r.Options.BcpackMode = DSTORAGE_BCPACK_MODE_BC2;
+        cases.push_back({r, E_NOTIMPL, "unsupported BCPack mode is not implemented yet"});
         r = file_request(b, 0, few.data(), 8);
         r.Options.SwizzleMode = DSTORAGE_SWIZZLE_MODE_4K_4K_8K;
         cases.push_back({r, E_NOTIMPL, "swizzle is not implemented yet"});
@@ -1145,8 +1146,8 @@ void test_zlib(Env& env) {
         {file.size() - 16, 32, 64, E_DSTORAGE_END_OF_FILE, nullptr, "a zlib source past the end of the file"},
         {at_dynamic, z, 3191, E_DSTORAGE_INVALID_INTERMEDIATE_SIZE, nullptr, "zlib with an IntermediateSize", 0,
          16},
-        {at_dynamic, z, 3191, E_NOTIMPL, nullptr, "zlib and BCPack is not implemented yet",
-         static_cast<uint64_t>(DSTORAGE_BCPACK_MODE_BC1) << options::kBcpackShift, 64},
+        {at_dynamic, z, 3191, E_NOTIMPL, nullptr, "zlib and unsupported BCPack mode is not implemented yet",
+         static_cast<uint64_t>(DSTORAGE_BCPACK_MODE_BC2) << options::kBcpackShift, 64},
         {at_dynamic, z, 3191, E_NOTIMPL, nullptr, "zlib and swizzle is not implemented yet",
          static_cast<uint64_t>(DSTORAGE_SWIZZLE_MODE_4K_4K_8K) << options::kSwizzleShift},
     };
@@ -1326,6 +1327,9 @@ void test_physical_pages(Env& env) {
     {
         fill_pages(c, 2, 0xA5);
         check(xmem_map_pages(mapped_win, 2, c) == mapped_win, "pre-map c[0..1]");
+        const auto address = reinterpret_cast<std::uintptr_t>(mapped_win) + kPage64k - 40;
+        const auto before_write = leonida::physical_texture_pages::resident_stamp(address, 100);
+        check(before_write != 0, "two mapped pages make a texture range resident");
         ULONG_PTR page_ids[2] = {static_cast<ULONG_PTR>(c[0]), static_cast<ULONG_PTR>(c[1])};
         DSTORAGE_REQUEST r{};
         r.Options.DestinationIsPhysicalPages = 1;
@@ -1340,11 +1344,15 @@ void test_physical_pages(Env& env) {
         fq->Submit();
         check(wait_complete(s, 0), "0x200000 pre-mapped cross-page read completes");
         check_hr(s->GetHResult(0), S_OK, "0x200000 pre-mapped cross-page read succeeds");
+        check(leonida::physical_texture_pages::resident_stamp(address, 100) > before_write,
+              "streamed texture pages are marked changed before status completion");
         check(all_byte(mapped_win, kPage64k - 40, 0xA5), "0x200000 leaves prefix before DestinationPageOffset untouched");
         check(std::memcmp(mapped_win + kPage64k - 40, env.big.data() + 123, 100) == 0,
               "0x200000 writes exact bytes across physical page boundary");
         check(all_byte(mapped_win + kPage64k + 60, kPage64k - 60, 0xA5), "0x200000 leaves suffix untouched");
         check(xmem_map_pages(mapped_win, 2, nullptr) == mapped_win, "unmap c[0..1]");
+        check(leonida::physical_texture_pages::resident_stamp(address, 100) == 0,
+              "unmapped texture pages make the range nonresident");
     }
 
     // 2. Direct file read (0x200000) into unmapped, non-contiguous & cross-allocation pages (>2 MiB? 131,172 bytes).
@@ -1563,6 +1571,62 @@ void test_physical_pages(Env& env) {
         check_hr(s->GetHResult(10), E_DSTORAGE_ZLIB_PARITY_FAIL, "0x600001 bad Adler-32 reports parity failure");
         const std::vector<uint8_t> untouched_m = read_pages(a, 3);
         check(all_byte(untouched_m.data(), untouched_m.size(), 0xCC), "0x600001 failed inflate leaves pages untouched");
+    }
+
+    // Synthetic BC5 from tests/test_bcpack.py's encode_lanes. A local profile supplies the first block's
+    // history entry. The second refers to the first and the other six use neutral endpoints.
+    {
+        const std::vector<uint8_t> packed{
+            0x19, 0x1a, 0x1d, 0x1e, 0x1d, 0x1d, 0x1d, 0x1d, 0x04, 0x03, 0x06, 0x04, 0x04, 0x03, 0x03, 0x03,
+            0x7a, 0xc0, 0x73, 0x02, 0x1b, 0x18, 0x18, 0x18, 0xe7, 0x80, 0xe1, 0x8e, 0x3a, 0x8c, 0x8c, 0x8c,
+            0x78, 0x4f, 0xd3, 0x6c, 0xe2, 0x59, 0x59, 0x59, 0xe0, 0x10, 0x28, 0xa4, 0x2e, 0x80, 0x80, 0x80,
+            0xb4, 0x8b, 0xae, 0xbe, 0x1d, 0x1c, 0x1d, 0x1d, 0x03, 0x05, 0x03, 0x03, 0x18, 0x41, 0x18, 0x18,
+            0x8c, 0xb8, 0x8c, 0x8c, 0x59, 0xe1, 0x59, 0x59, 0x80, 0x4f, 0x80, 0x80, 0x4f, 0x42, 0x05, 0xa7,
+        };
+        std::vector<uint8_t> expected{
+            13, 10, 0xc9, 0x06, 0, 0, 0, 0, 17, 18, 0, 0x40, 0x12, 0, 0, 0,
+            13, 10, 0, 0, 0, 0, 0, 0, 17, 18, 0, 0, 0, 0, 0, 0,
+        };
+        for (unsigned ch = 0; ch < 12; ++ch) expected.insert(expected.end(), {128, 128, 0, 0, 0, 0, 0, 0});
+        const auto local_history = env.game / L"data" / L"bc5.json";
+        const std::string profile = R"({"codec":"bc5","confirmed":{"255":[11,13,17,19]}})";
+        write_file(local_history, {profile.begin(), profile.end()});
+        check(SetEnvironmentVariableW(L"LEONIDA_BCPACK_HISTORY", local_history.c_str()) != 0,
+              "set the synthetic BC5 history profile");
+        write_file(env.game / L"data" / L"bc5.bin", packed);
+        IDStorageFileX* bf = open(env, L"GAME:\\data\\bc5.bin");
+        fill_pages(c, 2, 0xBB);
+        ULONG_PTR ids[2] = {static_cast<ULONG_PTR>(c[0]), static_cast<ULONG_PTR>(c[1])};
+        constexpr UINT16 offset = kPage64k - 32;
+        DSTORAGE_REQUEST request{};
+        request.Options.DestinationIsPhysicalPages = 1;
+        request.Options.BcpackMode = DSTORAGE_BCPACK_MODE_BC5;
+        request.DestinationPageArray = ids;
+        request.DestinationPageOffset = offset;
+        request.DestinationSize = static_cast<UINT32>(expected.size());
+        request.File = bf;
+        request.SourceSize = static_cast<UINT32>(packed.size());
+        fq->EnqueueRequest(&request);
+        fq->EnqueueStatus(s, 12);
+        fq->Submit();
+        check(wait_complete(s, 12), "0x20000a cross-page BC5 completes");
+        check_hr(s->GetHResult(12), S_OK, "0x20000a cross-page BC5 succeeds");
+        const auto got = read_pages(c, 2);
+        check(std::equal(expected.begin(), expected.end(), got.begin() + offset) &&
+                  all_byte(got.data(), offset, 0xBB) &&
+                  all_byte(got.data() + offset + expected.size(), got.size() - offset - expected.size(), 0xBB),
+              "0x20000a writes exact BC5 blocks and leaves adjacent bytes untouched");
+        fill_pages(c, 2, 0xBB);
+        --request.SourceSize;
+        fq->EnqueueRequest(&request);
+        fq->EnqueueStatus(s, 13);
+        fq->Submit();
+        check(wait_complete(s, 13), "a truncated BC5 request completes");
+        check_hr(s->GetHResult(13), E_DSTORAGE_DECOMPRESSION_ERROR, "a truncated BC5 stream fails");
+        const auto untouched = read_pages(c, 2);
+        check(all_byte(untouched.data(), untouched.size(), 0xBB), "a failed BC5 request leaves both pages untouched");
+        SetEnvironmentVariableW(L"LEONIDA_BCPACK_HISTORY", nullptr);
+        bf->Release();
     }
 
     // 5. Visibility before completion signal (TestFence::on_signal + StatusArray + EnqueueSetEvent).

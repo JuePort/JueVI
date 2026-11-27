@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -74,6 +75,115 @@ void for_each_in(std::uintptr_t begin, std::uintptr_t end, F&& f) {
 }
 
 }  // namespace leonida::title_page_aliases
+
+namespace leonida::physical_texture_pages {
+
+// XMem publishes mappings and physical writes before their completion escapes to the title.
+struct State {
+    std::shared_mutex mutex;
+    std::unordered_map<std::uintptr_t, std::uint64_t> pages;
+    std::atomic<std::uint64_t> epoch{0};
+};
+
+inline State& state() {
+    static State s;
+    return s;
+}
+
+enum class Change { map, unmap, write };
+
+inline void changed(std::uintptr_t begin, std::uintptr_t end, Change change) {
+    if (end <= begin) return;
+    constexpr auto page = title_page_aliases::kPageSize;
+    auto& s = state();
+    std::unique_lock lock(s.mutex);
+    const auto stamp = s.epoch.load(std::memory_order_relaxed) + 1;
+    for (auto at = begin & ~(page - 1); at < end; at += page) {
+        if (change == Change::map) s.pages[at] = stamp;
+        else if (change == Change::unmap) s.pages.erase(at);
+        else if (const auto it = s.pages.find(at); it != s.pages.end()) it->second = stamp;
+        if (end - at <= page) break;
+    }
+    s.epoch.store(stamp, std::memory_order_release);
+}
+
+inline std::uint64_t epoch() { return state().epoch.load(std::memory_order_acquire); }
+
+// Zero means the subresource still has holes. Every new mapping has a newer stamp than its old view.
+inline std::uint64_t resident_stamp(std::uintptr_t begin, std::size_t size) {
+    if (size == 0 || size > UINTPTR_MAX - begin) return 0;
+    constexpr auto page = title_page_aliases::kPageSize;
+    auto& s = state();
+    std::shared_lock lock(s.mutex);
+    const auto end = begin + size;
+    std::uint64_t stamp = 0;
+    for (auto at = begin & ~(page - 1); at < end; at += page) {
+        const auto it = s.pages.find(at);
+        if (it == s.pages.end()) return 0;
+        stamp = (std::max)(stamp, it->second);
+        if (end - at <= page) break;
+    }
+    return stamp;
+}
+
+}  // namespace leonida::physical_texture_pages
+
+namespace leonida::title_texture_views {
+
+// A CPU-inaccessible 64 KiB-page reservation is the GPU view of the latest
+// unpaired CPU reservation of the same size. xcl uses the same pairing.
+struct Reservation {
+    std::uintptr_t base;
+    std::size_t size;
+    std::uintptr_t gpu = 0;
+};
+
+struct State {
+    std::mutex mutex;
+    std::vector<Reservation> reservations;
+};
+
+inline State& state() {
+    static State s;
+    return s;
+}
+
+inline void reserve(std::uintptr_t base, std::size_t size, DWORD allocation_type, DWORD protect) {
+    constexpr DWORD pages_64k = 0x20400000;
+    constexpr DWORD graphics_noaccess = 0x800;
+    if ((allocation_type & (pages_64k | MEM_RESERVE | MEM_COMMIT)) != (pages_64k | MEM_RESERVE)) return;
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    if ((protect & 0xff) != PAGE_NOACCESS) {
+        s.reservations.push_back({base, size});
+    } else if (protect & graphics_noaccess) {
+        const auto cpu = std::find_if(s.reservations.rbegin(), s.reservations.rend(), [size](const Reservation& r) {
+            return r.size == size && r.gpu == 0;
+        });
+        if (cpu != s.reservations.rend()) cpu->gpu = base;
+    }
+}
+
+inline void release(std::uintptr_t base) {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    std::erase_if(s.reservations, [base](const Reservation& r) { return r.base == base; });
+    for (auto& r : s.reservations)
+        if (r.gpu == base) r.gpu = 0;
+}
+
+inline std::uintptr_t cpu_address(std::uintptr_t address, std::size_t size) {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    for (const auto& r : s.reservations) {
+        if (r.gpu == 0 || address < r.gpu || size > r.size) continue;
+        const auto offset = address - r.gpu;
+        if (offset <= r.size - size) return r.base + offset;
+    }
+    return 0;
+}
+
+}  // namespace leonida::title_texture_views
 
 namespace leonida::kernel_writes {
 

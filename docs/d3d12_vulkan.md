@@ -1546,6 +1546,14 @@ still resolve it through the buffer VA index, which knows slot-133 buffers by th
 the GPU writes into a copy does not reach the title's pages. A pointer the title hides elsewhere (a raw VA inside its
 constant data that a shader dereferences) is not seen by the layer and keeps the title's VA.
 
+Explicitly tiled, shader-readable 2D images backed by XMem can be created before their pages are resident.
+XMem advances a page stamp on mapping and on writes through DirectStorage. The Vulkan submission prelude detiles
+fully resident mips whose stamps changed and records their uploads before the draws. A failed submission leaves
+those mips eligible for retry. The submission order follows VIctory's texture refresh approach.
+The game reserves a second GPU-only 64 KiB-page window of the same size as its CPU window. Following xcl,
+the runtime pairs those reservations and uses the corresponding CPU offset for an otherwise unbacked GPU mip.
+`d3d12_draw_test` maps the pages after image creation and reads back the updated pixels from Vulkan for both views.
+
 Why not give each buffer its own BDA and set `heap_base = 0`? Because 25,865 of the 26,503 shaders (97.6%)
 truncate descriptor-table pointers to 32 bits, and host BDAs are not guaranteed to be below 4 GB. The arena keeps console VAs low and stable.
 

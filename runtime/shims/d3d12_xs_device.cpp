@@ -154,33 +154,62 @@ std::vector<DescriptorRange>& descriptor_ranges() {
 
 std::atomic<std::size_t> g_custom_range_count{0};
 
+std::atomic<PlacedAtVaHandler> g_placed_at_va{nullptr};
+
 std::mutex& placed_textures_mutex() {
     static auto* m = new std::mutex;
     return *m;
 }
-std::unordered_map<std::uint64_t, ID3D12Resource*>& placed_textures() {
-    static auto* map = new std::unordered_map<std::uint64_t, ID3D12Resource*>;
+struct PlacedTextureEntry {
+    ID3D12Resource* res = nullptr;
+    bool detiled = false;
+};
+std::unordered_map<std::uint64_t, PlacedTextureEntry>& placed_textures() {
+    static auto* map = new std::unordered_map<std::uint64_t, PlacedTextureEntry>;
     return *map;
 }
-void register_placed_texture(std::uint64_t va, ID3D12Resource* res) {
+void register_placed_texture(std::uint64_t va, ID3D12Resource* res, bool detiled = false) {
     if (!va || !res) return;
     res->AddRef();
     ID3D12Resource* old = nullptr;
     {
         std::lock_guard lock(placed_textures_mutex());
         auto& slot = placed_textures()[va];
-        old = slot;
-        slot = res;
+        old = slot.res;
+        slot.res = res;
+        slot.detiled = detiled;
     }
     if (old) old->Release();
 }
-ID3D12Resource* find_placed_texture(std::uint64_t va) {
+ID3D12Resource* find_placed_texture(std::uint64_t va, bool* detiled_out = nullptr) {
     if (!va) return nullptr;
     std::lock_guard lock(placed_textures_mutex());
     auto it = placed_textures().find(va);
-    if (it == placed_textures().end() || !it->second) return nullptr;
-    it->second->AddRef();
-    return it->second;
+    if (it == placed_textures().end() || !it->second.res) return nullptr;
+    it->second.res->AddRef();
+    if (detiled_out) *detiled_out = it->second.detiled;
+    return it->second.res;
+}
+bool resource_is_custom_heap(ID3D12Resource* res) {
+    if (!res) return false;
+    D3D12_HEAP_PROPERTIES hp{};
+    return SUCCEEDED(res->GetHeapProperties(&hp, nullptr)) && hp.Type == D3D12_HEAP_TYPE_CUSTOM;
+}
+bool va_prefix_has_nonzero_data(std::uint64_t va) {
+    if (!va) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return false;
+    const std::uintptr_t end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (end <= va) return false;
+    const std::size_t n = std::min<std::size_t>(end - static_cast<std::uintptr_t>(va), 65536u);
+    const auto* w = reinterpret_cast<const std::uint64_t*>(va);
+    const std::size_t words = n / sizeof(std::uint64_t);
+    for (std::size_t i = 0; i < words; ++i) {
+        if (w[i] != 0) return true;
+    }
+    return false;
 }
 
 std::mutex& heap_alloc_mutex() {
@@ -2596,21 +2625,78 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
     const char* why = read_srv_words(texture_words, view_desc, shape);
     if (!why) {
         if (shape.resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            ID3D12Resource* tex = find_placed_texture(shape.va);
+            bool was_detiled = false;
+            ID3D12Resource* tex = find_placed_texture(shape.va, &was_detiled);
+            if (tex) {
+                const D3D12_RESOURCE_DESC existing = tex->GetDesc();
+                const D3D12_RESOURCE_DESC wanted = pc_resource_desc(shape.resource);
+                const bool mips_ok = (wanted.MipLevels == 0) || (existing.MipLevels >= wanted.MipLevels);
+                if (existing.Dimension != wanted.Dimension || existing.Width != wanted.Width ||
+                    existing.Height != wanted.Height || existing.DepthOrArraySize != wanted.DepthOrArraySize ||
+                    !mips_ok) {
+                    tex->Release();
+                    tex = nullptr;
+                    was_detiled = false;
+                } else if (!was_detiled && shape.va &&
+                           !(static_cast<std::uint32_t>(existing.Flags) &
+                             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+                           va_prefix_has_nonzero_data(shape.va)) {
+                    // The texture was initially created empty (e.g. before DirectStorage populated its pages);
+                    // now its pages have data, so upgrade it to a detiled Vulkan texture once.
+                    if (auto handler = g_placed_at_va.load(std::memory_order_acquire)) {
+                        D3D12_RESOURCE_DESC placed_desc = wanted;
+                        placed_desc.Alignment = 0;
+                        placed_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                            static_cast<std::uint32_t>(placed_desc.Flags) &
+                            ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+                        placed_desc.Layout = shape.resource.Layout;
+                        ID3D12Resource* upgraded = nullptr;
+                        if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(shape.va), placed_desc,
+                                              6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */, __uuidof(ID3D12Resource),
+                                              reinterpret_cast<void**>(&upgraded))) &&
+                            upgraded) {
+                            if (resource_is_custom_heap(upgraded)) {
+                                tex->Release();
+                                tex = upgraded;
+                                register_placed_texture(shape.va, tex, true);
+                            } else {
+                                upgraded->Release();
+                                register_placed_texture(shape.va, tex, true);
+                            }
+                        } else {
+                            register_placed_texture(shape.va, tex, true);
+                        }
+                    }
+                }
+            }
             bool created = false;
             if (!tex) {
                 D3D12_RESOURCE_DESC pc_res = pc_resource_desc(shape.resource);
                 pc_res.Alignment = 0;
                 pc_res.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
                     static_cast<std::uint32_t>(pc_res.Flags) & ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
-                const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                                 D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
-                if (SUCCEEDED(self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pc_res,
-                                                                  D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
-                                                                  IID_PPV_ARGS(&tex))) &&
-                    tex) {
-                    register_placed_texture(shape.va, tex);
-                    created = true;
+                if (auto handler = g_placed_at_va.load(std::memory_order_acquire); handler && shape.va) {
+                    D3D12_RESOURCE_DESC placed_desc = pc_res;
+                    placed_desc.Layout = shape.resource.Layout;
+                    if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(shape.va), placed_desc,
+                                          6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */, __uuidof(ID3D12Resource),
+                                          reinterpret_cast<void**>(&tex))) &&
+                        tex) {
+                        register_placed_texture(shape.va, tex, resource_is_custom_heap(tex));
+                        created = true;
+                    }
+                }
+                if (!tex) {
+                    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                     D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+                    if (SUCCEEDED(self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pc_res,
+                                                                      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
+                                                                      IID_PPV_ARGS(&tex))) &&
+                        tex) {
+                        register_placed_texture(shape.va, tex, false);
+                        created = true;
+                    }
                 }
             }
             if (tex) {
@@ -3662,7 +3748,6 @@ std::uint64_t proxy_get_resource_allocation_info2(DeviceProxy* self, std::uint64
 // `state` is 0xFFFFFFFF, which is no PC state. The resource is a buffer on those pages, made by the handler the
 // device behind the proxy registered (set_placed_at_va_handler), with the PC flags kept and the layout made
 // ROW_MAJOR, as slot 76 does.
-std::atomic<PlacedAtVaHandler> g_placed_at_va{nullptr};
 
 HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_RESOURCE_DESC* xbox_desc,
                                        std::uint32_t state, const IID* riid, void** out) {
@@ -3715,7 +3800,7 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     if (SUCCEEDED(hr) && pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && va && *out) {
         ID3D12Resource* res = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
-            register_placed_texture(reinterpret_cast<std::uint64_t>(va), res);
+            register_placed_texture(reinterpret_cast<std::uint64_t>(va), res, resource_is_custom_heap(res));
             res->Release();
         }
     }

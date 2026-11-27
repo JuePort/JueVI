@@ -12,8 +12,7 @@
 //     destination only when it is exactly DestinationSize bytes; a stream that fails leaves the destination as it was.
 //   - A DestinationIsPhysicalPages request resolves its 64 KiB DestinationPageArray entries through xmem.cpp
 //     (xmem.h) starting at DestinationPageOffset, writing direct, memory-sourced, and zlib-inflated payloads.
-//   - BCPack, swizzle and SourceIsPhysicalPages requests fail with E_NOTIMPL for now (later PRs: they become
-//     stages between the read and the destination write, BCPack after the inflate).
+//   - BC1 and BC5 decode after the optional inflate and before the destination write.
 // Nothing here goes online or touches the GPU.
 #include <windows.h>
 #include <d3d12.h>
@@ -21,21 +20,26 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include "../src/bcpack.h"
 #include "../src/shader_library.h"  // leonida::zlib_inflate
 #include "dstorage_xs_abi.h"
 #include "shims.h"
@@ -44,6 +48,11 @@
 
 using namespace dsx;
 static_assert(sizeof(ULONG_PTR) == sizeof(uint64_t));
+
+#ifdef LEONIDA_BCPACK_REFERENCE
+extern "C" bool leonida_reference_bcpack_decode(uint8_t mode, const uint8_t* source, size_t source_size,
+                                                uint8_t* destination, size_t destination_size);
+#endif
 
 namespace {
 
@@ -69,6 +78,81 @@ bool trace_requests() {
         return setting && setting[0] == '1';
     }();
     return enabled;
+}
+
+std::optional<leonida::bcpack::Bc5History> read_bc5_history(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::string text(64 * 1024, '\0');
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!file.eof() || file.bad()) return std::nullopt;
+    text.resize(static_cast<size_t>(file.gcount()));
+    std::string_view json(text);
+    if (json.starts_with("\xEF\xBB\xBF")) json.remove_prefix(3);
+
+    using leonida::Json;
+    Json root;
+    if (!leonida::JsonReader(json).parse(root) || root.kind != Json::Kind::object) return std::nullopt;
+    const Json* section = root.find("bc5");
+    if (!section) section = &root;
+    const Json* codec = section->find("codec");
+    if (codec && (codec->kind != Json::Kind::string || codec->string != "bc5")) return std::nullopt;
+    const Json* confirmed = section->find("confirmed");
+    if (!confirmed || confirmed->kind != Json::Kind::object) return std::nullopt;
+
+    leonida::bcpack::Bc5History history{};
+    for (const auto& [key, row] : confirmed->object) {
+        size_t slot = 0;
+        const auto end = key.data() + key.size();
+        const auto [parsed, error] = std::from_chars(key.data(), end, slot);
+        if (error != std::errc{} || parsed != end || slot >= history.size() || history[slot] ||
+            row.kind != Json::Kind::array || row.array.size() != 4) return std::nullopt;
+        std::array<uint8_t, 4> endpoints{};
+        for (size_t i = 0; i < endpoints.size(); ++i) {
+            const Json& v = row.array[i];
+            if (v.kind != Json::Kind::number || v.number < 0 || v.number > 255) return std::nullopt;
+            endpoints[i] = static_cast<uint8_t>(v.number);
+            if (endpoints[i] != v.number) return std::nullopt;
+        }
+        history[slot] = endpoints;
+    }
+    return history;
+}
+
+const leonida::bcpack::Bc5History* bc5_history() {
+    static const auto history = []() -> std::optional<leonida::bcpack::Bc5History> {
+        constexpr wchar_t name[] = L"LEONIDA_BCPACK_HISTORY";
+        const DWORD bytes = GetEnvironmentVariableW(name, nullptr, 0);
+        if (!bytes) return std::nullopt;
+        std::wstring path(bytes, L'\0');
+        const DWORD length = GetEnvironmentVariableW(name, path.data(), bytes);
+        if (!length || length >= bytes) return std::nullopt;
+        path.resize(length);
+        auto result = read_bc5_history(path);
+        if (result) log_once("bc5_history", "Loaded local BC5 endpoint history");
+        else log_once("bc5_history", "Cannot read local BC5 endpoint history");
+        return result;
+    }();
+    return history ? &*history : nullptr;
+}
+
+bool reference_bcpack_mode(uint64_t mode) {
+#ifdef LEONIDA_BCPACK_REFERENCE
+    return mode >= DSTORAGE_BCPACK_MODE_BC3 && mode <= DSTORAGE_BCPACK_MODE_BC7;
+#else
+    (void)mode;
+    return false;
+#endif
+}
+
+bool decode_bcpack(uint64_t mode, const uint8_t* source, size_t source_size, std::vector<uint8_t>& out) {
+    const auto* history = mode == DSTORAGE_BCPACK_MODE_BC5 ? bc5_history() : nullptr;
+#ifdef LEONIDA_BCPACK_REFERENCE
+    if (reference_bcpack_mode(mode) && !history) {
+        log_once("bcpack_reference", "BCPack modes 3–7 use the local VIctory decoder");
+        return leonida_reference_bcpack_decode(static_cast<uint8_t>(mode), source, source_size, out.data(), out.size());
+    }
+#endif
+    return leonida::bcpack::decode(mode, source, source_size, out.data(), out.size(), history);
 }
 
 std::string guid_text(const GUID& g) {
@@ -1068,10 +1152,12 @@ private:
         const uint64_t o = r.Options.AsUINT64;
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
-        if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
+        const uint64_t bcpack_mode = options::bcpack(o);
+        if (bcpack_mode > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
-        if (options::bcpack(o) != 0 || options::swizzle(o) != 0) {
-            log_once("decompress", "BCPack and swizzle requests are not implemented yet (E_NOTIMPL)");
+        if (options::swizzle(o) != 0 ||
+            (bcpack_mode != 0 && !leonida::bcpack::mode_supported(bcpack_mode) && !reference_bcpack_mode(bcpack_mode))) {
+            log_once("decompress", "Unsupported BCPack mode or swizzle request (E_NOTIMPL)");
             return E_NOTIMPL;
         }
         if (o & options::kSourcePages) {
@@ -1079,13 +1165,26 @@ private:
             return E_NOTIMPL;
         }
         const bool zlib = options::zlib(o);
-        // IntermediateSize is the BCPack data's size between the inflate and the BCPack decode (DSTORAGE_REQUEST), so
-        // it is 0 for every request that gets here (BCPack is refused above).
-        if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+        // IntermediateSize is the BCPack data's size between the inflate and the BCPack decode (DSTORAGE_REQUEST).
+        if (bcpack_mode != 0 && zlib) {
+            if (r.IntermediateSize == 0 || r.IntermediateSize <= r.SourceSize ||
+                r.IntermediateSize >= r.DestinationSize || r.IntermediateSize > kMaxRequestBytes) {
+                return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+            }
+        } else if (r.IntermediateSize != 0) {
+            return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+        }
         // E_DSTORAGE_INVALID_DESTINATION_SIZE: without decompression DestinationSize must equal the source's length,
-        // with it it must be larger (dstorageerr.h's description; DSTORAGE_REQUEST says the same of DestinationSize).
-        if (zlib ? r.DestinationSize <= r.SourceSize : r.DestinationSize != r.SourceSize)
+        // with it it must be larger (and a whole number of BC blocks for BCPack).
+        if (bcpack_mode != 0) {
+            const size_t blk = leonida::bcpack::block_bytes(bcpack_mode);
+            if (r.DestinationSize == 0 || blk == 0 || (r.DestinationSize % blk) != 0 ||
+                r.DestinationSize <= r.SourceSize) {
+                return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+            }
+        } else if (zlib ? r.DestinationSize <= r.SourceSize : r.DestinationSize != r.SourceSize) {
             return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+        }
         const bool memory = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
         const bool dst_pages = (o & options::kDestinationPages) != 0;
         const uint64_t total = static_cast<uint64_t>(r.DestinationSize) + (memory ? r.SourceSize : 0u);
@@ -1104,6 +1203,7 @@ private:
             if (!r.File) return E_INVALIDARG;
             if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
         }
+        if (bcpack_mode != 0) return bcpack_request(e, memory, zlib, bcpack_mode);
         if (zlib) return inflate_request(e, memory);
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
         if (memory) return write_destination(r, r.Source, r.SourceSize, true);
@@ -1189,9 +1289,70 @@ private:
                 case leonida::ZlibError::limit: hr = E_DSTORAGE_DECOMPRESSION_ERROR; break;  // longer than the destination
                 default: hr = E_DSTORAGE_ZLIB_BAD_DATA; break;
             }
-        } else if (result.size() != r.DestinationSize) {
-            hr = E_DSTORAGE_DECOMPRESSION_ERROR;  // shorter than the destination
+        } else if (result.size() > r.DestinationSize ||
+                   (!r.Options.DestinationIsPhysicalPages && result.size() != r.DestinationSize)) {
+            hr = E_DSTORAGE_DECOMPRESSION_ERROR;  // wrong length for the destination
+        } else if (result.size() < r.DestinationSize) {
+            result.resize(r.DestinationSize, 0);
         }
+        if (FAILED(hr)) {
+            std::lock_guard lock(stats().mutex);
+            ++stats().s.DecompressionErrors;
+            return hr;
+        }
+        return write_destination(r, result.data(), result.size(), false);
+    }
+
+    HRESULT bcpack_request(const Entry& e, bool memory, bool zlib, uint64_t bcpack_mode) {
+        const DSTORAGE_REQUEST& r = e.request;
+        std::vector<uint8_t> source, inflated, result;
+        try {
+            source.resize(r.SourceSize);
+            if (zlib) inflated.reserve(r.IntermediateSize);
+            result.resize(r.DestinationSize);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        if (r.SourceSize != 0) {
+            if (memory) {
+                if (!guarded_move(source.data(), r.Source, r.SourceSize)) return E_DSTORAGE_ACCESS_VIOLATION;
+            } else if (const HRESULT hr = read_request(e, source.data()); FAILED(hr)) {
+                return hr;
+            }
+        }
+        const uint8_t* packed_ptr = source.data();
+        size_t packed_size = source.size();
+        set_decompression_pending(+1);
+        HRESULT hr = S_OK;
+        const auto start = profile_start();
+        if (zlib) {
+            leonida::ZlibError why = leonida::ZlibError::none;
+            const bool ok = leonida::zlib_inflate(source, inflated, r.IntermediateSize, &why);
+            if (!ok) {
+                switch (why) {
+                    case leonida::ZlibError::header: hr = E_DSTORAGE_ZLIB_BAD_HEADER; break;
+                    case leonida::ZlibError::checksum: hr = E_DSTORAGE_ZLIB_PARITY_FAIL; break;
+                    case leonida::ZlibError::limit: hr = E_DSTORAGE_DECOMPRESSION_ERROR; break;
+                    default: hr = E_DSTORAGE_ZLIB_BAD_DATA; break;
+                }
+            } else if (inflated.size() != r.IntermediateSize) {
+                hr = E_DSTORAGE_DECOMPRESSION_ERROR;
+            } else {
+                packed_ptr = inflated.data();
+                packed_size = inflated.size();
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            log_once("bcpack", "BCPack requests are decoded on the CPU (leonida::bcpack)");
+            try {
+                if (!decode_bcpack(bcpack_mode, packed_ptr, packed_size, result))
+                    hr = E_DSTORAGE_DECOMPRESSION_ERROR;
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            }
+        }
+        if (profile_enabled()) profile_inflate_ += ProfileClock::now() - start;
+        set_decompression_pending(-1);
         if (FAILED(hr)) {
             std::lock_guard lock(stats().mutex);
             ++stats().s.DecompressionErrors;

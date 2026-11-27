@@ -95,8 +95,8 @@ The first boot with the executable settles most of this: the dry-run report show
      (`E_DSTORAGE_INVALID_FILE_HANDLE`);
   3. reserved option bits (`E_DSTORAGE_RESERVED_FIELDS`), then the source type against the queue's
      (`E_DSTORAGE_INVALID_SOURCE_TYPE`);
-  4. BCPack mode above 7, swizzle mode above 4 (`_INVALID_BCPACK_MODE`, `_INVALID_SWIZZLE_MODE`), then BCPack or
-     swizzle, with or without zlib, then `SourceIsPhysicalPages` (`E_NOTIMPL`, logged once: later PRs);
+  4. BCPack mode above 7, swizzle mode above 4 (`_INVALID_BCPACK_MODE`, `_INVALID_SWIZZLE_MODE`), then unsupported
+     BCPack or swizzle modes and `SourceIsPhysicalPages` (`E_NOTIMPL`);
   5. an `IntermediateSize` (`_INVALID_INTERMEDIATE_SIZE`: it is the size between the inflate and the BCPack decode,
      so only a zlib + BCPack request has one), a `DestinationSize` other than `SourceSize` without zlib, or not
      larger than `SourceSize` with it (`_INVALID_DESTINATION_SIZE`: the rule `dstorageerr.h` gives for that code,
@@ -160,17 +160,24 @@ The first boot with the executable settles most of this: the dry-run report show
 
 - **Physical-page destinations (`DestinationIsPhysicalPages`)**: supported for direct file reads (`0x200000`,
   parallel read-ahead and serial), zlib file/memory decompression (`0x200001`, `0x600001`), and direct memory copies
-  (`0x600000`). `DestinationPageArray` and `DestinationPageOffset` resolve against `xmem.cpp`'s 64 KiB backing via
+  (`0x600000`). BC1 and BC5 use the same destination writer. `DestinationPageArray` and `DestinationPageOffset`
+  resolve against `xmem.cpp`'s 64 KiB backing via
   `rt::xmem::access_physical_pages` (upfront page-ID validation, coalesced section views unmapped before completion,
   and `leonida::kernel_writes::reopen` on overlapping mapped title views for `ShadowPages`).
+- **BCPack** (`BcpackMode`) decodes BC1 and BC5 in `runtime/src/bcpack.h` using the rANS model and confirmed
+  history from `tools/bcpack.py`. With both zlib and BCPack, `IntermediateSize` is the inflate output size and
+  `FileOffset` must be 16-byte aligned. Destination writes begin after both stages succeed. To overlay additional
+  confirmed BC5 endpoints, set `LEONIDA_BCPACK_HISTORY` to a local `bc5.json` in the format produced by
+  `tools/bcpack_history_calib.py`. The shim reads the `confirmed` entries on its first BC5 request and falls back to
+  the built-in history for other entries. `dstorage_test` exercises a local profile across two physical pages and
+  checks that a failed decode leaves both pages intact.
+  Configure `LEONIDA_BCPACK_REFERENCE_SOURCE_DIR` with a local VIctory `crates/victory-formats/src` directory to
+  build its GPL decoder for modes 3–7. The Windows build uses Rust's `x86_64-pc-windows-msvc` target and reads the
+  format tables from that local checkout at build time. An explicit BC5 history profile selects Leonida's BC5 path.
 
 ## Not done yet (later PRs)
 
-- **BCPack** (`BcpackMode`; `tools/bcpack.py` is the reference decoder), then **swizzle** (`SwizzleMode`). The
-  decode order is DEFLATE, BCPack, swizzle; with both zlib and BCPack `IntermediateSize` is the size between them
-  (the inflate's output, the BCPack decoder's input), and `FileOffset` must be 16-byte aligned. Each becomes a stage
-  after `inflate_request`'s inflate and before its destination write, so the request checks above stay where they
-  are.
+- **BC2 and swizzle** (`SwizzleMode`). Swizzle is the final stage after DEFLATE and BCPack.
 - **Physical-page sources** (`SourceIsPhysicalPages`): arrays of 64 KiB page numbers from
   `XMemAllocatePhysicalPages`; still fails with `E_NOTIMPL`.
 - **GPU memory**: the console API has no GPU destinations of its own (memory is unified, so a destination is an
@@ -191,7 +198,7 @@ fixed-Huffman block) from text the test rebuilds, and stored-block streams the t
 block followed by the dynamic one. They are read from a file and from memory (also in place); a bad header, a
 preset dictionary, a reserved block type, a truncated stream, an Adler-32 mismatch, a stream shorter and one longer
 than `DestinationSize`, a stored stream larger than its result, an unaligned offset, an `IntermediateSize`, zlib with
-BCPack or swizzle (`E_NOTIMPL`), an unreadable source and an unwritable destination each get their code, a failed
+an unsupported BCPack mode or swizzle (`E_NOTIMPL`), an unreadable source and an unwritable destination each get their code, a failed
 stream leaves its destination untouched, and the decompression statistics count them.
 
 ## Sources and licences
