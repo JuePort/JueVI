@@ -2,7 +2,10 @@
 
 The Python exporter can replay a locally measured reconstruction profile for 2D BC1, BC3, BC4, BC5, BC6H and BC7 textures and 2D arrays. A single-entry export accepts `--calibration PROFILE.json`. The assets stage discovers `<work>/bcpack-calibration.json`. The profile is data. The compiled library is loaded from this crate's release build directory.
 
-From the repository root, build with Rust/Cargo and run in the Python environment where NumPy is installed:
+The Cargo build uses the vendored [BCPack entropy decoder](../../third_party/bcpack-rs/README.md). For BCPack
+during game startup, see the [DirectStorage runtime guide](../../docs/directstorage.md#what-the-shim-does).
+
+From the repository root, build with Rust/Cargo and run in the Python environment where NumPy is installed.
 
 ```text
 python -m pip install numpy

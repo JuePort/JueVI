@@ -2,8 +2,15 @@
 
 Standard library only; no GPU, no LLVM, no SPIRV-Tools, no game files.
 
-    python -I scripts/run_semantic_tests.py tests/semantic        # one file per core: 26 s instead of 253 s on 16 cores
-    python -m unittest discover -s tests/semantic -v             # the same tests, one file after another
+Run from the repository root.
+
+```sh
+python -I scripts/run_semantic_tests.py tests/semantic
+python -m unittest discover -s tests/semantic -p test_lane_masks_edge_cases.py
+```
+
+The second command runs one test file for a quick check. Vulkan drawing, upload and pipeline tests are
+listed in the [runtime test guide](../../runtime/README.md#tests).
 
 The runner starts `python -m unittest <file>` for each file, several at a time, prints the output of the files that
 fail and one summary line; `-j N` sets how many run at once (`-j 1` is the discover command above) and `-v` prints

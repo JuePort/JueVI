@@ -6,9 +6,10 @@ Each decoder handle serializes decode calls. The returned PCM block owns its sam
 
 The tests build packets in memory; they do not open or contain audio fixtures. The synthetic C++ smoke test verifies the exported ABI and ownership boundary.
 
-This PR adds the decoder boundary only; the Windows XAudio2 engine/source-voice adapter is a follow-up stage.
+The crate builds a standalone library. Wiring it to a Windows XAudio2 source voice is pending. The runtime's
+current XApu command queue decodes Opus through libopus. [Runtime audio status](../README.md#retail-startup)
 
-Run:
+Run these commands from the repository root.
 
 ```powershell
 cargo fmt --manifest-path runtime/xma_decoder/Cargo.toml -- --check

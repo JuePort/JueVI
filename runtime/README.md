@@ -1,9 +1,8 @@
 # gta6rt
 
-`gta6rt` is the native Windows runtime for the Xbox Series build. It is deliberately small: the game
-executable is still missing from the package used here, so this directory contains the machinery that
-can be built and tested without it — the PE loader, the measured import shims, and the GPU/Vulkan test
-tools.
+`gta6rt` is the Windows runtime for the Xbox Series build. This directory contains the PE loader, the Xbox
+import shims and the Vulkan backend. The runtime can run under Wine, and its synthetic tests use fixtures built
+from source. See the [retail startup status](#retail-startup).
 
 ## Build
 
@@ -356,31 +355,53 @@ yet: `at_quick_exit` handlers (`quick_exit` runs none) and the thread-local dest
 `LEONIDA_D3D12=vulkan`, clears a render target and reads it back on the Vulkan device: the loader, the game thread,
 the Xbox-ABI proxies and the device in one process (`test/fixtures/tiny_frame.cpp`; `test/check_tiny_frame.py` checks
 the verdict, the `shim` binding and the call order in the `--trace-d3d12` output, and skips without a Vulkan GPU).
-The game does not boot yet. The missing executable blocks the import-driven work: the real device
-entry point, command-list/queue/fence extensions, `PresentX`, and most of the `xgameruntime` surface (an offline
-shim covers `XGameRuntimeInitialize`, device/console queries, `XTaskQueue` and `XAsync`; see `xgameruntime_test`). The
-D3D12-to-Vulkan design and the measured console ABI are in
-The game does not boot yet, and none of this has been measured against the real executable. The missing executable
-blocks the import-driven work:
 
-- The device entry point: `D3D12XboxCreateDevice` exists and wraps the PC or the Vulkan-backed device in the
-  measured-slot proxy, but its parameter and flag layout is unmeasured, and the Xbox device vtable is only partly
-  measured: the FSR DLL's calls confirm device slots 14, 15, 16, 18, 19, 27, 38, 62 and 76, slot 67 is a
-  console-only pipeline call, and the rest is open (`docs/d3d12_vulkan.md`, question 2).
-- The command-queue and fence extensions: the proxies forward the public slots, and the console's own methods past
-  them (`PresentX`, `SuspendX`, `ResumeX`) have unknown slots, so they are refused with a log.
-  `PresentX` and the frame events themselves are implemented (`shims/xbox_present.*`, `xbox_present_test`) but
-  nothing reaches them yet: their queue and device slots are unmeasured.
-- Most of the `xgameruntime` surface: an offline shim covers `XGameRuntimeInitialize`, device/console queries,
-  `XTaskQueue` and `XAsync`, and `QueryApiImpl` serves `XThreadingImpl`, `XErrorImpl`, `XNetworkingImpl`,
-  `XPersistentLocalStorageImpl` and `XSystemImpl` (see `xgameruntime_test`); any other class is refused with a log.
+## Retail startup
 
-The D3D12-to-Vulkan design and the measured console ABI are in
-[docs/d3d12_vulkan.md](../docs/d3d12_vulkan.md); the shader translator and its GPU checks are described
-in [docs/design.md](../docs/design.md), and the differential-validation design is in the shader-validation
-work.
+With a saved profile on an RX 5500M, the retail executable reaches the menu, plays the intro and displays the
+illustrated loading screen under Wine with `LEONIDA_D3D12=vulkan`. `D3D12XboxCreateDevice` and `PresentX` run in
+this path. With `LEONIDA_LAZY_PSO=1`, compute and ordinary graphics modules load on first use. Three runs accepted
+the A button in 35–46 seconds. [Startup measurements](../ESTADO.md#arranque-hasta-el-menú)
+
+- **World entry.** The loading screen stayed visible for over 30 minutes in a manual test. The startup trace
+  recorded a fault while copying texture backing at 51 seconds. The guarded copy can discard that upload. At
+  6 minutes 20 seconds, it recorded write faults in two game threads. The startup trace covers 15 minutes
+  42 seconds. With only those trace events and no console log, the cause of the stall remains open.
+- **3D pipelines.** The RX 5500M lacks `VK_EXT_mesh_shader`. Mesh pipelines requested by the title still need a
+  supported device or a complete fallback on RDNA1. Gameplay frame rates remain unmeasured.
+- **Intro audio.** Audio cuts out during the intro and was reported to play normally during the loading screen.
+  The XApu startup trace records the first call per API or command type. Diagnosing the cuts requires timing
+  decode completions and checking PCM delivery to the audio output.
+
+See the [D3D12-to-Vulkan design](../docs/d3d12_vulkan.md), the [shader translator contract](../docs/design.md)
+and the [shader validation design](../docs/shader_validation.md).
 
 No game data, keys, or extracted assets belong in this directory or in the repository.
+
+### Capture logs under Wine
+
+Use a private Wine prefix and overlay in a network-isolated session. Set the paths to your generated port, your
+package and your prepared overlay. The Bash block can also be pasted into Fish.
+
+```bash
+bash -o pipefail -c '
+    port="/absolute/path/to/port"
+    package="/absolute/path/to/package"
+    overlay="/absolute/path/to/private/overlay"
+    export WINEPREFIX="/absolute/path/to/private/wine-prefix"
+    run_dir=$(mktemp -d "$HOME/leonida-run.XXXXXX") || exit 1
+    printf "Logs in %s\n" "$run_dir"
+    env LEONIDA_D3D12=vulkan LEONIDA_LAZY_PSO=1 LEONIDA_VIDEO_PROFILE=1 \
+        "$port/gta6rt.sh" --run "Z:$package/game_scarlett_master.exe" \
+        --game-dir "Z:$package" --overlay "Z:$overlay" \
+        --trace "Z:$run_dir/boot.jsonl" 2>&1 | tee "$run_dir/runtime.log"
+'
+```
+
+`boot.jsonl` records selected startup and exception events. `runtime.log` captures console output, including
+video timings and periodic XApu decode counters on builds with libopus. For a loading stall, set
+`LEONIDA_DSTORAGE_TRACE=1` on a diagnostic run to record DirectStorage requests and completions in the console log.
+Keep both files outside the repository. [Boot runbook](../docs/boot.md)
 
 ### First-boot D3D12 trace
 
@@ -415,10 +436,11 @@ from the ANSI code page.
 | `unimplemented_call` | first call of each unimplemented import | `import` (`dll!name`), `caller` (module+RVA) |
 | `xmem_attributes` | the first `XMemAlloc`, `XMemFree`, `XMemAllocDefault`, `XMemFreeDefault` and `XMemVirtualAlloc` for each distinct raw attribute word (not every allocation) | `api`, `attributes`, `size` (not for the frees), `caller` (module+RVA) |
 | `xmem_physical_pages` | the first `XMemAllocatePhysicalPages` for each distinct attribute word | `api`, `attributes`, `pages`, `caller` |
+| `audio_queue` | first call per traced XApu/XDsp API and first enqueue per XApu command type | `api`, `value`, `caller` (module+RVA) |
 | `file_open_failed` | a guest `CreateFileW`/`CreateFile2` that fails (at most 256 events) | `api`, `path` (as the title passed it), `error` (Win32), `caller` (module+RVA) |
 | `int3_skipped` | with `LEONIDA_SKIP_INT3` set: first int3 at each address, which is then stepped over | `at` (module+RVA) |
 | `debug_string` | `OutputDebugStringA/W` with no debugger attached | `text` |
-| `exception` | any exception, before handlers run | `code`, `at`, `access`/`address` for access violations, `cpp` for C++ throws, `stack` (up to 16 frames) |
+| `exception` | an exception observed by the startup trace handler, including faults handled later | `code`, `at`, `access`/`address` for access violations, `cpp` for C++ throws, `stack` (up to 16 frames) |
 | `exit` / `error` | `--run` returns, or the loader throws | `code` / `what` |
 
 Every line also has `seq` and `t` (seconds since the trace opened). Addresses are `module+0xRVA` for mapped images,

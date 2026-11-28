@@ -5,7 +5,8 @@ Native D3D12 golden-image renderer for the conformance suite. It renders every s
 colour back through a readback heap, checks every `conform::PixelCheck` against the
 pixels, and writes `<scene>.png` plus `manifest.json`.
 
-No swapchain, no window, no present. One process run produces one complete set of images.
+One offscreen run produces six PNGs and a manifest. Use the manifest with the [comparison tool](../COMPARE.md)
+to check the declared pixels or compare against another renderer.
 
 The contract lives in `../spec` and is read, never modified:
 
@@ -25,7 +26,7 @@ cd tools/conformance/native
 
 Equivalently: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1`.
 
-Requirements, all already present on this machine:
+The build requires CMake 3.21 or newer and the following Windows tools.
 
 * Visual Studio 2022 x64 toolset (`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`).
 * Windows SDK 10.0.26100 (`d3d12`, `dxgi`, `windowscodecs`; no d3dx12 helpers, no third-party code).
@@ -114,8 +115,9 @@ is byte-comparable between runs.
 
 ## Verified
 
-Transcripts from this machine: RTX 5070 Ti (default pick) and AMD Radeon iGPU
-(`--adapter 0`), one Windows install.
+The recorded test machine had an RTX 5070 Ti and an AMD Radeon iGPU. Its iGPU was at `--adapter 0`.
+The verification script checks for those adapter names. On another machine, use the adapter list shown by
+`conform_native` and run the renderer directly.
 
 **All checks pass, both adapters.** `scripts\verify.ps1` prints `VERIFY: PASS` and exits 0:
 

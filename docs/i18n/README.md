@@ -6,7 +6,8 @@ The English documentation ([`README.md`](../../README.md), [`CONTRIBUTING.md`](.
 Community translations live here and cover **stable onboarding text only** (what the project is, own-copy and
 no-game-data rules, prerequisites, build commands, stage order, and common troubleshooting). They intentionally
 omit the daily-moving project status table, format notes, and `docs/design.md` so copies do not drift out of
-date, and they require no build or CI changes.
+date, and they require no build or CI changes. See the [current project status](../../README.md#project-status)
+and the [Wine log capture instructions](../../runtime/README.md#capture-logs-under-wine).
 
 A language is added when a contributor volunteers to maintain it and keeps the synced commit below up to date.
 

@@ -4582,6 +4582,11 @@ public:
         }
         const leonida::ShaderLibrary* library = device_.library();
         if (!library) return E_FAIL;
+        static const bool lazy_pso = [] {
+            char buf[8] = {};
+            size_t len = 0;
+            return getenv_s(&len, buf, "LEONIDA_LAZY_PSO") == 0 && len > 1 && buf[0] != '0';
+        }();
 
         struct Stage {
             const char* name;
@@ -4674,15 +4679,6 @@ public:
                 }
                 code_stage = &stage;
             }
-            if (const HRESULT hr = device_.graphics_source(*stage.entry, stage.cached, stage.words); FAILED(hr)) return hr;
-            const auto inner = stage.cached.inner;
-            if (inner.fully_covered &&
-                (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
-                 device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
-                 (inner.post_depth && !device_.conservative_post_depth_coverage))) {
-                log_once("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
-                return E_NOTIMPL;
-            }
         }
         // --f16-interp-fallback (SHADER-378): align/synthesize VS decoded f16 halves for this (VS, PS) pair before
         // creating the shader modules so colliding PS and high-param producers link within MoltenVK's 30 locations.
@@ -4693,6 +4689,15 @@ public:
         Stage& ps_stage = stages[2];
         const bool link_halves = vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
                                  !ps_stage.entry->f16_halves.empty();
+        const bool defer_modules = lazy_pso && !rect_list && !depth24_fragment && !link_halves;
+        if (!defer_modules) {
+            for (auto& stage : stages) {
+                if (!stage.entry) continue;
+                const HRESULT hr = device_.graphics_source(*stage.entry, stage.cached, stage.words);
+                if (FAILED(hr)) return hr;
+                if (!supports_inner_coverage(stage.cached, stage.bit)) return E_NOTIMPL;
+            }
+        }
         if (vs_stage.entry && (rect_list || link_halves) && vs_stage.words.empty())
             vs_stage.words = library->spirv(*vs_stage.entry);
         if (ps_stage.entry && (depth24_fragment || link_halves) && ps_stage.words.empty())
@@ -4714,19 +4719,10 @@ public:
         // (src/spirv_stores.h). Without it the pipeline would be created all the same and break
         // VUID-RuntimeSpirv-NonWritable-06340 / -06341, so the PSO is refused here with the stage named.
         for (const Stage& stage : stages) {
-            if (!stage.entry) continue;
-            const bool pixel = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT;
-            const VkBool32 allowed = pixel ? device_.info.features.fragmentStoresAndAtomics
-                                           : device_.info.features.vertexPipelineStoresAndAtomics;
+            if (!stage.entry || defer_modules) continue;
             const bool writable = link_halves && !stage.words.empty()
                 ? leonida::spirv_declares_writable_storage(stage.words) : stage.cached.writable;
-            if (allowed || !writable) continue;
-            std::fprintf(stderr,
-                         "[rt] d3d12: %s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
-                         "the device does not have it enabled, so the pipeline is refused\n",
-                         stage.entry->name.c_str(), stage.name,
-                         pixel ? "fragmentStoresAndAtomics" : "vertexPipelineStoresAndAtomics");
-            return E_NOTIMPL;
+            if (!supports_shader_writes(*stage.entry, stage.bit, writable)) return E_NOTIMPL;
         }
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
@@ -4748,7 +4744,9 @@ public:
             module_info.codeSize = stage.words.size() * 4;
             module_info.pCode = stage.words.data();
             VkShaderModule module = VK_NULL_HANDLE;
-            if (patched_module) {
+            if (defer_modules) {
+                recipe_.deferred_modules[stage_infos.size()] = stage.entry;
+            } else if (patched_module) {
                 if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) return E_FAIL;
                 modules_.push_back(module);
             } else {
@@ -5099,11 +5097,6 @@ public:
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
         recipe_.blend = blend;
-        static const bool lazy_pso = [] {
-            char buf[8] = {};
-            size_t len = 0;
-            return getenv_s(&len, buf, "LEONIDA_LAZY_PSO") == 0 && len > 1 && buf[0] != '0';
-        }();
         if (!lazy_pso) {
             graphics_.pipeline = build(0);
             if (!graphics_.pipeline) return E_FAIL;
@@ -5189,16 +5182,7 @@ public:
                 }
             }
         }
-        const std::vector<std::uint32_t> words = library->spirv(*entry);
-        if (words.empty()) {
-            std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
-            return E_FAIL;
-        }
-
-        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        module_info.codeSize = words.size() * 4;
-        module_info.pCode = words.data();
-        if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module_) != VK_SUCCESS) return E_FAIL;
+        compute_entry_ = entry;
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
@@ -5213,7 +5197,6 @@ public:
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
         compute_stage_ = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         compute_stage_.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        compute_stage_.module = module_;
         compute_stage_.pName = "main";
         subgroup_size_for(*entry, compute_required_size_, compute_stage_);
 
@@ -5251,6 +5234,7 @@ private:
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         // One per entry of create_graphics's stage table (VS, GS, PS), static_assert there; what `stages` chain.
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_sizes[3]{};
+        const leonida::ShaderEntry* deferred_modules[3]{};
         std::vector<VkVertexInputAttributeDescription> attributes;
         std::vector<VkVertexInputBindingDescription> bindings;
         std::vector<VkVertexInputBindingDivisorDescriptionEXT> divisors;
@@ -5264,8 +5248,39 @@ private:
         VkPipelineColorBlendStateCreateInfo blend{};
     };
 
+    bool supports_inner_coverage(const DeviceState::GraphicsModule& shader, VkShaderStageFlagBits bit) const {
+        const auto inner = shader.inner;
+        if (!inner.fully_covered || (bit == VK_SHADER_STAGE_FRAGMENT_BIT &&
+            device_.conservative_raster_tier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 &&
+            (!inner.post_depth || device_.conservative_post_depth_coverage))) return true;
+        log_once("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(bit));
+        return false;
+    }
+
+    bool supports_shader_writes(const leonida::ShaderEntry& entry, VkShaderStageFlagBits bit, bool writable) const {
+        const bool pixel = bit == VK_SHADER_STAGE_FRAGMENT_BIT;
+        const auto& features = device_.info.features;
+        if (!writable || (pixel ? features.fragmentStoresAndAtomics : features.vertexPipelineStoresAndAtomics))
+            return true;
+        std::fprintf(stderr, "[rt] d3d12: %s writes storage and requires %s\n", entry.name.c_str(),
+                     pixel ? "fragmentStoresAndAtomics" : "vertexPipelineStoresAndAtomics");
+        return false;
+    }
+
     // The graphics pipeline with the formats of the `unbound` slots (leonida::GraphicsPipeline::variant) undefined.
-    VkPipeline build(std::uint32_t unbound) const {
+    VkPipeline build(std::uint32_t unbound) {
+        for (std::size_t i = 0; i < recipe_.stages.size(); ++i) {
+            auto& stage = recipe_.stages[i];
+            if (stage.module) continue;
+            if (i >= std::size(recipe_.deferred_modules) || !recipe_.deferred_modules[i]) return VK_NULL_HANDLE;
+            const auto& entry = *recipe_.deferred_modules[i];
+            DeviceState::GraphicsModule shader;
+            std::vector<std::uint32_t> words;
+            if (FAILED(device_.graphics_source(entry, shader, words)) || !supports_inner_coverage(shader, stage.stage) ||
+                !supports_shader_writes(entry, stage.stage, shader.writable)) return VK_NULL_HANDLE;
+            stage.module = device_.graphics_module(entry, words);
+            if (!stage.module) return VK_NULL_HANDLE;
+        }
         // The stride state is last: a pipeline without vertex bindings (a full-screen pass that builds its vertices
         // from SV_VertexID) leaves it out, since no vkCmdBindVertexBuffers2 would ever set it
         // (VUID-vkCmdDraw-pStrides-04913).
@@ -5383,6 +5398,19 @@ private:
     VkPipeline build_compute() {
         std::lock_guard lock(variants_mutex_);
         if (pipeline_.pipeline) return pipeline_.pipeline;
+        if (!module_) {
+            const auto words = device_.shader_library.spirv(*compute_entry_);
+            if (words.empty()) {
+                std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", compute_entry_->name.c_str());
+                return VK_NULL_HANDLE;
+            }
+            VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            module_info.codeSize = words.size() * sizeof(words.front());
+            module_info.pCode = words.data();
+            if (device_.context->vk.vkCreateShaderModule(device_.info.device, &module_info, nullptr, &module_) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            compute_stage_.module = module_;
+        }
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipeline_info.stage = compute_stage_;
         if (compute_stage_.pNext) pipeline_info.stage.pNext = &compute_required_size_;
@@ -5400,6 +5428,7 @@ private:
 
     DeviceState& device_;
     leonida::ComputePipeline pipeline_;
+    const leonida::ShaderEntry* compute_entry_ = nullptr;
     VkPipelineShaderStageCreateInfo compute_stage_{};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required_size_{};
     leonida::GraphicsPipeline graphics_;

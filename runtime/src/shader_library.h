@@ -841,8 +841,7 @@ public:
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
         auto path = dir_;
         path += "/" + entry.name + ".spv";
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        return read_spirv_words(file, file.tellg());
+        return read_spirv_file(path);
     }
 
 private:

@@ -955,16 +955,11 @@ private:
         }
     }
 
-    // Only validated, bounded uncompressed file reads go through staging. Other requests keep their usual path.
-    static bool can_read_ahead(const Entry& e) {
-        const auto& r = e.request;
-        const uint64_t o = r.Options.AsUINT64;
-        const bool ok_opts = o == 0 || o == options::kDestinationPages;
-        const bool has_dst = (o & options::kDestinationPages) ? (r.DestinationPageArray != nullptr)
-                                                              : (r.Destination != nullptr);
+    // Stage compressed input as well as raw input. Decode and publish only when the queue retires the request.
+    bool can_read_ahead(const Entry& e) const {
         return e.type == Entry::Type::Request && !e.cancelled && SUCCEEDED(e.enqueue_error) && e.file_counted &&
-               ok_opts && r.IntermediateSize == 0 && has_dst && r.SourceSize != 0 &&
-               r.SourceSize == r.DestinationSize && r.SourceSize <= kParallelReadBytes;
+               e.request.SourceSize != 0 && e.request.SourceSize <= kParallelReadBytes &&
+               SUCCEEDED(validate_request(e));
     }
 
     void take_next(size_t lane) {
@@ -1065,7 +1060,7 @@ private:
 
     // Runs on the worker. since_notify_ is the first failure since the last status entry or fence signal: the
     // HRESULT a status entry reports.
-    void process(Entry& e, const ParallelRead* read) {
+    void process(Entry& e, ParallelRead* read) {
         const ULONGLONG started = read ? read->started : e.trace_seq ? GetTickCount64() : 0;
         HRESULT hr = e.enqueue_error;
         HRESULT status_result = S_OK;
@@ -1079,7 +1074,7 @@ private:
                     const auto start = profile_start();
                     if (read) {
                         hr = read->result;
-                        if (SUCCEEDED(hr)) hr = write_destination(e.request, read->bytes.data(), read->bytes.size(), false);
+                        if (SUCCEEDED(hr)) hr = execute_request(e, std::move(read->bytes));
                     } else {
                         set_pending(+1);
                         hr = execute_request(e);
@@ -1147,7 +1142,7 @@ private:
         }
     }
 
-    HRESULT execute_request(const Entry& e) {
+    HRESULT validate_request(const Entry& e) const {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
@@ -1203,11 +1198,24 @@ private:
             if (!r.File) return E_INVALIDARG;
             if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
         }
-        if (bcpack_mode != 0) return bcpack_request(e, memory, zlib, bcpack_mode);
-        if (zlib) return inflate_request(e, memory);
+        return S_OK;
+    }
+
+    HRESULT execute_request(const Entry& e, std::vector<uint8_t> source = {}) {
+        if (source.empty()) {
+            if (const HRESULT hr = validate_request(e); FAILED(hr)) return hr;
+        }
+        const DSTORAGE_REQUEST& r = e.request;
+        const uint64_t options_word = r.Options.AsUINT64;
+        const uint64_t bcpack_mode = options::bcpack(options_word);
+        const bool zlib = options::zlib(options_word);
+        const bool memory = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
+        if (bcpack_mode != 0) return bcpack_request(e, memory, zlib, bcpack_mode, std::move(source));
+        if (zlib) return inflate_request(e, memory, std::move(source));
+        if (!source.empty()) return write_destination(r, source.data(), source.size(), false);
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
         if (memory) return write_destination(r, r.Source, r.SourceSize, true);
-        if (dst_pages) return read_physical_request(e);
+        if (options_word & options::kDestinationPages) return read_physical_request(e);
         return read_request(e, r.Destination);
     }
 
@@ -1258,16 +1266,17 @@ private:
     // E_DSTORAGE_ZLIB_BAD_HEADER, bad or truncated deflate data E_DSTORAGE_ZLIB_BAD_DATA, an Adler-32 mismatch
     // E_DSTORAGE_ZLIB_PARITY_FAIL, and a stream that inflates to more or fewer bytes than DestinationSize
     // E_DSTORAGE_DECOMPRESSION_ERROR (no code names a size mismatch; this is the header's generic one).
-    HRESULT inflate_request(const Entry& e, bool memory) {
+    HRESULT inflate_request(const Entry& e, bool memory, std::vector<uint8_t> source) {
         const DSTORAGE_REQUEST& r = e.request;
-        std::vector<uint8_t> source, result;
+        const bool needs_read = source.empty() && r.SourceSize != 0;
+        std::vector<uint8_t> result;
         try {
-            source.resize(r.SourceSize);
+            if (needs_read) source.resize(r.SourceSize);
             result.reserve(r.DestinationSize);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
-        if (r.SourceSize != 0) {
+        if (needs_read) {
             if (memory) {
                 if (!guarded_move(source.data(), r.Source, r.SourceSize)) return E_DSTORAGE_ACCESS_VIOLATION;
             } else if (const HRESULT hr = read_request(e, source.data()); FAILED(hr)) {
@@ -1303,17 +1312,18 @@ private:
         return write_destination(r, result.data(), result.size(), false);
     }
 
-    HRESULT bcpack_request(const Entry& e, bool memory, bool zlib, uint64_t bcpack_mode) {
+    HRESULT bcpack_request(const Entry& e, bool memory, bool zlib, uint64_t bcpack_mode, std::vector<uint8_t> source) {
         const DSTORAGE_REQUEST& r = e.request;
-        std::vector<uint8_t> source, inflated, result;
+        const bool needs_read = source.empty() && r.SourceSize != 0;
+        std::vector<uint8_t> inflated, result;
         try {
-            source.resize(r.SourceSize);
+            if (needs_read) source.resize(r.SourceSize);
             if (zlib) inflated.reserve(r.IntermediateSize);
             result.resize(r.DestinationSize);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
-        if (r.SourceSize != 0) {
+        if (needs_read) {
             if (memory) {
                 if (!guarded_move(source.data(), r.Source, r.SourceSize)) return E_DSTORAGE_ACCESS_VIOLATION;
             } else if (const HRESULT hr = read_request(e, source.data()); FAILED(hr)) {

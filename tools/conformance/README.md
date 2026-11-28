@@ -1,12 +1,8 @@
 # Conformance harness: does the Vulkan-backed D3D12 device render what D3D12 renders?
 
-The shim in `runtime/` reimplements D3D12 on Vulkan. Its device, resource, view, sampler,
-copy, clear and barrier paths are covered by `runtime/test/`, but nothing today checks the
-thing that matters most: **that a draw produces the same pixels as the host's D3D12.**
-
-This harness defines a small set of deterministic scenes, renders them with native D3D12 on
-the same machine, and checks every pixel that the scene claims. When the shim's draw path
-lands, the same scenes go through it and the two image sets are diffed.
+This harness defines small deterministic scenes, renders them with native D3D12 and checks the expected pixels.
+The comparator can also diff two renderer manifests. The in-tree Vulkan drawing tests use their own synthetic
+fixtures. [Native renderer](native/README.md) · [Runtime tests](../../runtime/README.md#tests)
 
 ## Layout
 
@@ -21,7 +17,7 @@ tools/conformance/
 
 ## The scenes
 
-Seven scenes, each chosen to make one failure visible at an exact coordinate:
+The six scenes check specific pixels for the following behaviours.
 
 | scene | proves |
 |---|---|
@@ -56,35 +52,15 @@ Requirements: Windows with the D3D12 runtime, Visual Studio 2022 (C++ x64), Wind
 installs). The renderer needs a D3D12 device with feature level 11_0 — it runs on the
 Microsoft Basic Render Driver as well as on hardware.
 
-## Status today
+## Vulkan comparison
 
-Against the shim as of `2e5c0f2`, the driver in the pull request reports:
+The current checkout supplies the native renderer and the comparator. The historical shim check at `2e5c0f2`
+passed the clear scene and stopped at `CreateRootSignature` for the drawn scenes. The Vulkan runtime now has
+root signatures, graphics pipelines and draws covered by `d3d12_draw_test`. Comparing all six scenes end to end
+requires a shim renderer that writes the same manifest format.
 
-```
-clear          OK       3/3 pixel checks matched (row pitch 1024, readback 262144 bytes)
-fullscreen     BLOCKED  ID3D12Device::CreateRootSignature (E_NOTIMPL 0x80004001)
-depth_order    BLOCKED  ID3D12Device::CreateRootSignature (E_NOTIMPL 0x80004001)
-scissor        BLOCKED  ID3D12Device::CreateRootSignature (E_NOTIMPL 0x80004001)
-blend          BLOCKED  ID3D12Device::CreateRootSignature (E_NOTIMPL 0x80004001)
-indexed        BLOCKED  ID3D12Device::CreateRootSignature (E_NOTIMPL 0x80004001)
-```
-
-`clear` already proves the whole resource → clear → barrier → copy → readback chain through
-the Vulkan device. The five drawn scenes stop at the first call the shim genuinely lacks, so
-each one becomes a progress marker as the draw path lands: `CreateRootSignature` →
-`CreateGraphicsPipelineState` → the `SetPipelineState` / root-binding group → viewport and
-scissor → vertex/index buffers → `OMSetRenderTargets` → `DrawInstanced` /
-`DrawIndexedInstanced`.
-
-## The shader format question
-
-The reference renderer compiles HLSL to **DXIL** because native D3D12 requires it. The
-shim's documented contract is **SPIR-V**, because the game's shaders reach it from the RDNA2
-translator. A PSO implementation that understands only one of them cannot serve both.
-
-The cheapest resolution, when the draw path lands: compile each conformance shader twice
-(`dxc -T vs_6_6` and `dxc -spirv -T vs_6_6`) and let each renderer take the blob it wants.
-One workload, one set of expected pixels, no DXIL translator in the shim.
+The native renderer compiles HLSL to DXIL. A shim renderer can compile the same HLSL to SPIR-V with
+`dxc -spirv`. Both can use the expected pixels in the shared scene contract. [Comparator guide](COMPARE.md)
 
 ## Why the scenes are trustworthy
 
@@ -103,5 +79,4 @@ Three independent checks, all reproducible:
 
 Add a `Scene` to `spec/scenes.h` with its expected pixels. The renderer picks it up through
 `SceneKind`; `/we4062` makes an unhandled enumerator a build error, so a new kind cannot
-silently render as a clear-only scene. Add a matching row to the shim driver's switch when
-the draw path exists.
+silently render as a clear-only scene. Keep the checker and any alternate renderer in sync with the scene contract.

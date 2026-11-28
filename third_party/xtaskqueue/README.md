@@ -10,5 +10,7 @@ the Win32 sources and headers of `Source/Task/`, and `Source/Common/ResultMacros
 not included and nothing here goes online.
 
 libHttpClient's own `pch.h` pulls in that whole stack, so `runtime/shims/xtaskqueue/pch.h` stands in for it with
-the few macros and error codes `Source/Task` uses. To update: copy the same files from a newer commit, change the
-commit above and rebuild `xgameruntime_test`.
+the few macros and error codes `Source/Task` uses. The Windows build links the sources as `gta6rt_xtaskqueue`
+into the runtime and the GDK shim tests. To update the vendored copy, copy the same files from one newer commit,
+update the revision above, rebuild `xgameruntime_test` and run the CTest test named `xgameruntime`.
+See the [runtime test guide](../../runtime/README.md#tests).

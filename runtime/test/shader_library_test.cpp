@@ -418,6 +418,16 @@ int main() {
           emulated->emulated());
     CHECK(emulated->lds_bytes == 33332 && entry->lds_bytes == 0);  // workgroup bytes, emulation included (SHADER-309)
     CHECK(library.spirv(*entry).size() == 5);
+    {
+        std::vector<std::uint32_t> words(32768, 0x01234567);
+        words.front() = 0x07230203;
+        words.back() = 0x89abcdef;
+        std::ofstream spv(dir / "cs_test.spv", std::ios::binary | std::ios::trunc);
+        spv.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(words.front()));
+        spv.close();
+        CHECK(library.spirv(*entry) == words);
+        CHECK(read_spirv_file(dir / "missing.spv").empty());
+    }
     CHECK(!library.load((dir / "missing").string(), &error) && !error.empty());
     {
         std::ofstream index(dir / "index.json", std::ios::binary | std::ios::trunc);

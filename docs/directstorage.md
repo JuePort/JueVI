@@ -157,6 +157,9 @@ The first boot with the executable settles most of this: the dry-run report show
 - **Close and release**: `Close` submits what is enqueued, waits until the worker has run it all and stops the
   worker; later enqueues are dropped and recorded as `E_DSTORAGE_QUEUE_CLOSED`. The last `Release` closes the same
   way, so a queue released with requests in flight finishes them first.
+- **File read-ahead** uses a bounded pool and separate file handles to stage both raw and compressed requests.
+  The queue worker decodes zlib and BCPack at retirement, then publishes destination writes, errors and notifications
+  in submission order. `LEONIDA_DSTORAGE_READERS=1` selects the serial path for comparison.
 
 - **Physical-page destinations (`DestinationIsPhysicalPages`)**: supported for direct file reads (`0x200000`,
   parallel read-ahead and serial), zlib file/memory decompression (`0x200001`, `0x600001`), and direct memory copies
@@ -172,7 +175,8 @@ The first boot with the executable settles most of this: the dry-run report show
   the built-in history for other entries. `dstorage_test` exercises a local profile across two physical pages and
   checks that a failed decode leaves both pages intact.
   Configure `LEONIDA_BCPACK_REFERENCE_SOURCE_DIR` with a local VIctory `crates/victory-formats/src` directory to
-  build its GPL decoder for modes 3–7. The Windows build uses Rust's `x86_64-pc-windows-msvc` target and reads the
+  build its GPL decoder for modes 3–7. The same source layout is available in Victory NVIDIA Megafork. The Windows
+  build uses Rust's `x86_64-pc-windows-msvc` target and reads the
   format tables from that local checkout at build time. An explicit BC5 history profile selects Leonida's BC5 path.
 
 ## Not done yet (later PRs)

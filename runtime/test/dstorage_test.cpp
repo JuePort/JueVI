@@ -1239,6 +1239,34 @@ void test_zlib(Env& env) {
           "TotalDecompressionRequestCount counts the zlib requests that reached the inflate");
     check(after.DecompressionErrors - before.DecompressionErrors == 8, "DecompressionErrors counts the bad streams");
     check(after.PendingDecompressionRequestCount == 0, "no decompression is pending afterwards");
+
+    f = open(env, L"GAME:\\data\\zlib.bin");
+    q = make_queue(env, 0x80, false);
+    s = make_status(env, 1);
+    std::vector<uint8_t> shared(fixed_plain.size(), 0xee), rejected(dynamic_plain.size(), 0xee);
+    const auto compressed = [&](uint64_t offset, uint32_t source, std::vector<uint8_t>& target) {
+        auto request = file_request(f, offset, target.data(), static_cast<uint32_t>(target.size()));
+        request.SourceSize = source;
+        request.Options.AsUINT64 = options::kZlib;
+        q->EnqueueRequest(&request);
+    };
+    compressed(at_fixed, static_cast<uint32_t>(fixed.size()), shared);
+    compressed(at_check, z, rejected);
+    compressed(file.size(), z, rejected);
+    auto overwrite = file_request(f, at_dynamic, shared.data(), 1);
+    q->EnqueueRequest(&overwrite);
+    q->EnqueueStatus(s, 0);
+    q->Submit();
+    check(wait_complete(s, 0), "the mixed read-ahead batch completes");
+    check_hr(s->GetHResult(0), E_DSTORAGE_ZLIB_PARITY_FAIL, "the batch reports its first failure in queue order");
+    auto expected = fixed_plain;
+    expected.front() = dynamic.front();
+    check(shared == expected, "raw overwrite happens after the earlier inflate writes its destination");
+    check(std::all_of(rejected.begin(), rejected.end(), [](uint8_t byte) { return byte == 0xee; }),
+          "failed prefetched zlib requests leave the destination untouched");
+    s->Release();
+    q->Release();
+    f->Release();
 }
 
 std::vector<uint8_t> multi_stored_with_dynamic_tail(const std::vector<uint8_t>& prefix,
