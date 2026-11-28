@@ -29,10 +29,12 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_alloc_size.h"
 #include "d3d12_xs_desc_clean.h"
+#include "xmem.h"
 #include "../src/frame_pacer.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 
 #ifdef LEONIDA_VULKAN_DEVICE
+#include "d3d12_com.h"
 // PresentX wiring: the queue's console slots land on the Xbox presentation core, which needs the Vulkan layer's
 // WindowPresenter. Other builds of this file (mock and COM tests) keep the refused-slot behaviour.
 #include "xbox_present.h"
@@ -1495,14 +1497,17 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
         reinterpret_cast<const rt::d3d12::XboxPresentParameters*>(params));
     static std::atomic<std::uint64_t> present_count{0};
     static std::atomic<std::uint64_t> present_sum_ms{0};
+    static std::atomic<HRESULT> last_result{S_OK};
     static const ULONGLONG present_start = GetTickCount64();
     const ULONGLONG present_ms = GetTickCount64() - present_begin;
     present_sum_ms.fetch_add(present_ms, std::memory_order_relaxed);
     const std::uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 5 || (n % 60) == 0 || FAILED(hr)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx elapsed_ms=%llu\n",
+    const HRESULT previous = last_result.exchange(hr, std::memory_order_relaxed);
+    if (n <= 5 || (n % 60) == 0 || hr != previous) {
+        std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx elapsed_ms=%llu shown=%llu window=%d\n",
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
-                     static_cast<unsigned long>(hr), static_cast<unsigned long long>(GetTickCount64() - present_start));
+                     static_cast<unsigned long>(hr), static_cast<unsigned long long>(GetTickCount64() - present_start),
+                     static_cast<unsigned long long>(state->xbox->presenter().presented()), IsWindow(state->window));
     }
     if (n % 60 == 0)
         std::fprintf(stderr, "[rt] profile: PresentX #%llu average wait %.2f ms\n",
@@ -1521,6 +1526,42 @@ std::uint64_t queue_present_x(ChildProxy*, std::uint64_t, std::uint64_t, std::ui
 }
 
 #endif
+
+HRESULT queue_copy_page_mappings(ChildProxy* self, UINT count, const xmem::PageBatch* batches,
+                                 std::uintptr_t pool, UINT pages, UINT flags) try {
+#ifdef LEONIDA_VULKAN_DEVICE
+    if (flags || (count && !batches)) return E_INVALIDARG;
+    if (!count) return xmem::queue_page_mappings(count, batches, pool, pages, flags);
+    struct MappingCall {
+        std::vector<xmem::PageBatch> batches;
+        std::vector<std::vector<xmem::PageRange>> ranges;
+    };
+    auto copy = std::make_shared<MappingCall>();
+    copy->batches.resize(count);
+    copy->ranges.resize(count);
+    const auto process = GetCurrentProcess();
+    if (!ReadProcessMemory(process, batches, copy->batches.data(), count * sizeof(*batches), nullptr))
+        return E_INVALIDARG;
+    for (UINT i = 0; i < count; ++i) {
+        auto& batch = copy->batches[i];
+        if (!batch.count) continue;
+        auto& ranges = copy->ranges[i];
+        ranges.resize(batch.count);
+        if (!ReadProcessMemory(process, batch.ranges, ranges.data(), ranges.size() * sizeof(ranges[0]), nullptr))
+            return E_INVALIDARG;
+        batch.ranges = ranges.data();
+    }
+    return rt::d3d12::ordered_host_operation(reinterpret_cast<ID3D12CommandQueue*>(self->real),
+        [copy = std::move(copy), count, pool, pages, flags] {
+            return static_cast<std::int32_t>(xmem::queue_page_mappings(count, copy->batches.data(), pool, pages, flags));
+        });
+#else
+    (void)self;
+    return xmem::queue_page_mappings(count, batches, pool, pages, flags);
+#endif
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
 
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
@@ -1635,6 +1676,22 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 return hr_to_u64(S_OK);
             }
             if (Slot == (newer ? 32u : 30u)) return queue_present_x(self, a1, a2, a3);  // PresentX
+            if constexpr (Slot == 29 || Slot == 31) {
+                const bool undetected = self->queue_layout.load(std::memory_order_relaxed) == ChildProxy::kQueueLayoutUnknown &&
+                    self->device->console_layout.load(std::memory_order_relaxed) == ChildProxy::kQueueLayoutUnknown;
+                const bool maps_pages = Slot == (newer ? 31u : 29u) || (Slot == 31 && undetected && a1 && a2 && a3 && a4);
+                if (maps_pages && xmem::queue_page_mappings) {
+                    constexpr const char* method = "XboxID3D12CommandQueue::CopyPageMappingsBatchX";
+                    const auto hr = queue_copy_page_mappings(self, static_cast<UINT>(a1),
+                        reinterpret_cast<const xmem::PageBatch*>(a2), a3, static_cast<UINT>(a4), static_cast<UINT>(a5));
+                    static std::atomic<unsigned> calls{0};
+                    const auto n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if ((n & (n - 1)) == 0)
+                        std::fprintf(stderr, "[rt] d3d12_xs: CopyPageMappingsBatchX #%u batches=%u hr=0x%08x\n",
+                                     n, static_cast<UINT>(a1), static_cast<UINT>(hr));
+                    return hr_to_u64(d3d12_trace::result(method, hr));
+                }
+            }
             if (Slot == 35u) {
                 // Console ExecuteCommandListsX(count, lists) at queue slot 35 (#7286): unwrap list proxies and
                 // forward to PC slot 10 (ExecuteCommandLists).
@@ -3914,6 +3971,10 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             self, a1, desc, static_cast<std::uint32_t>(a3),
             reinterpret_cast<const D3D12_CLEAR_VALUE*>(a4), reinterpret_cast<const IID*>(a5),
             reinterpret_cast<void**>(a6));
+#ifdef LEONIDA_VULKAN_DEVICE
+        if (SUCCEEDED(hr6) && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && a1 && a6)
+            rt::d3d12::set_placed_texture_address(*reinterpret_cast<IUnknown**>(a6), reinterpret_cast<void*>(a1));
+#endif
         if (FAILED(hr6)) {
             std::fprintf(stderr,
                          "[rt] diag: slot 133 failed both 5-arg (hr=0x%08lx) and 6-arg (hr=0x%08lx) "

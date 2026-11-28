@@ -106,7 +106,7 @@ inline bool subgroup_workgroup_fits(const std::array<std::uint32_t, 3>& local_si
 //     Otherwise the outcome is `unavailable`.
 inline SubgroupRequest decide_subgroup_size(const ShaderEntry& entry, const SubgroupSizeCaps& caps) {
     SubgroupRequest r;
-    r.stage = subgroup_stage_bit(entry.stage);
+    r.stage = entry.has_mesh_compute() ? VK_SHADER_STAGE_COMPUTE_BIT : subgroup_stage_bit(entry.stage);
     if (!r.stage) return r;
     if (entry.emulated()) {
         r.outcome = SubgroupOutcome::emulated;

@@ -8,6 +8,7 @@
 // writes into `spirv/index.json`, next to `<name>.spv`. This header needs no Windows, Vulkan or third-party code:
 // it carries its own inflate (RFC 1950/1951), SHA-256 (FIPS 180-4) and a minimal JSON reader.
 
+#include "mesh_compute_vs.h"
 #include "spirv_words.h"
 
 #include <algorithm>
@@ -737,6 +738,9 @@ struct ShaderEntry {
     // against the device's maxMeshOutputVertices / maxMeshOutputPrimitives when a pipeline is created. 0: not given.
     std::uint32_t max_vertices = 0;
     std::uint32_t max_primitives = 0;
+    // --mesh-compute: GLCompute output slot layout when the mesh shader runs as compute (docs/design.md).
+    MeshComputeLayout mesh_compute;
+    bool has_mesh_compute() const { return mesh_compute.valid(); }
 };
 
 class ShaderLibrary {
@@ -844,12 +848,37 @@ public:
         return read_spirv_file(path);
     }
 
+    // The vertex shader for a --mesh-compute mesh entry: reads <dir>/<name>.mesh_vs.spv when present, otherwise
+    // generates the matching SPIR-V directly from `entry.mesh_compute`.
+    std::vector<std::uint32_t> mesh_vs_spirv(const ShaderEntry& entry) const {
+        auto path = dir_;
+        path += "/" + entry.name + ".mesh_vs.spv";
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (file) {
+            auto words = read_spirv_words(file, file.tellg());
+            if (!words.empty()) return words;
+        }
+        if (entry.has_mesh_compute()) return mesh_compute_vs_spirv(entry.mesh_compute);
+        return {};
+    }
+
 private:
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
     static std::uint32_t u32(const Json* value) {
         if (!value || value->kind != Json::Kind::number) return 0;
         const double n = value->number;
         return n >= 0 && n <= 4294967295.0 ? std::uint32_t(n) : 0;
+    }
+
+    static void parse_f16_halves(const Json* fh, std::map<std::uint32_t, std::array<std::uint32_t, 2>>& out) {
+        if (!fh || fh->kind != Json::Kind::object) return;
+        for (const auto& [key, val] : fh->object) {
+            if (key.empty() || val.kind != Json::Kind::array || val.array.size() != 2) continue;
+            char* end = nullptr;
+            const unsigned long param = std::strtoul(key.c_str(), &end, 10);
+            if (!end || *end != '\0') continue;
+            out[std::uint32_t(param)] = {u32(&val.array[0]), u32(&val.array[1])};
+        }
     }
 
     using LookupKey = std::pair<std::string_view, std::string_view>;
@@ -933,15 +962,7 @@ private:
                 for (const Json& item : in->array) e.inputs.push_back(u32(&item));
             if (const Json* o = meta.find("outputs"); o && o->kind == Json::Kind::array)
                 for (const Json& item : o->array) e.outputs.push_back(u32(&item));
-            if (const Json* fh = meta.find("f16_halves"); fh && fh->kind == Json::Kind::object) {
-                for (const auto& [key, val] : fh->object) {
-                    if (key.empty() || val.kind != Json::Kind::array || val.array.size() != 2) continue;
-                    char* end = nullptr;
-                    const unsigned long param = std::strtoul(key.c_str(), &end, 10);
-                    if (!end || *end != '\0') continue;
-                    e.f16_halves[std::uint32_t(param)] = {u32(&val.array[0]), u32(&val.array[1])};
-                }
-            }
+            parse_f16_halves(meta.find("f16_halves"), e.f16_halves);
             if (const Json* l = meta.find("literal_samplers"); l && l->kind == Json::Kind::array) {
                 for (const Json& item : l->array) {
                     if (item.kind != Json::Kind::array || item.array.size() != 4) continue;
@@ -952,6 +973,37 @@ private:
             }
             e.max_vertices = u32(meta.find("max_vertices"));
             e.max_primitives = u32(meta.find("max_primitives"));
+            if (const Json* mc = meta.find("mesh_compute"); mc && mc->kind == Json::Kind::object) {
+                MeshComputeLayout& lay = e.mesh_compute;
+                lay.slot_bytes = u32(mc->find("slot_bytes"));
+                lay.vertices = u32(mc->find("vertices"));
+                lay.vertex_stride = u32(mc->find("vertex_stride"));
+                lay.primitives = u32(mc->find("primitives"));
+                lay.primitive_stride = u32(mc->find("primitive_stride"));
+                lay.max_vertices = u32(mc->find("max_vertices"));
+                lay.max_primitives = u32(mc->find("max_primitives"));
+                lay.clip_count = u32(mc->find("clip_count"));
+                lay.clip_offset = u32(mc->find("clip_offset"));
+                lay.cull_count = u32(mc->find("cull_count"));
+                lay.cull_offset = u32(mc->find("cull_offset"));
+                lay.push_constant_bytes = u32(mc->find("push_constant_bytes"));
+                if (const Json* ad = mc->find("address_dwords"); ad) {
+                    if (ad->kind == Json::Kind::array && ad->array.size() == 2)
+                        lay.address_dwords = {u32(&ad->array[0]), u32(&ad->array[1])};
+                    else if (ad->kind == Json::Kind::null)
+                        lay.address_dwords = {0, 0};
+                }
+                if (const Json* ps = mc->find("params"); ps && ps->kind == Json::Kind::object) {
+                    for (const auto& [key, val] : ps->object) {
+                        if (key.empty() || val.kind != Json::Kind::number) continue;
+                        char* end = nullptr;
+                        const unsigned long param = std::strtoul(key.c_str(), &end, 10);
+                        if (!end || *end != '\0') continue;
+                        lay.params[std::uint32_t(param)] = u32(&val);
+                    }
+                }
+                parse_f16_halves(mc->find("f16_halves"), lay.f16_halves);
+            }
             if (by_fspx) fspx_entries_[{e.stage, e.fspx_code_sha256}].push_back(e);
             if (by_fssm) entries_[{e.stage, e.fssm_sha256}].push_back(std::move(e));
             if (by_fspx && (prefix == "fspx/" || prefix == "library/")) ++fspx_count_;

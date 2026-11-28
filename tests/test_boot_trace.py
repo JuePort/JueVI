@@ -148,6 +148,7 @@ class BootTraceTests(unittest.TestCase):
             "at": "synthetic.exe+0x2010",
             "access": "read",
             "address": "0x0",
+            "memory": {"base": "0x0", "size": "0x10000", "state": "0x10000"},
             "stack": ["synthetic.exe+0x2010", "synthetic.exe+0x1000"],
         }
         for limit, preceding in ((1, early), (10, early), (10, early[:-1])):
@@ -164,7 +165,10 @@ class BootTraceTests(unittest.TestCase):
                     [exc["at"] for exc in preceding[:limit - 1]] + [final["at"]],
                 )
                 self.assertEqual(startup["exceptions"][-1]["stack"], final["stack"])
-                self.assertIn("synthetic.exe+0x2010 (read 0x0)", bt.format_text(summary, limit))
+                self.assertEqual(startup["exceptions"][-1]["memory"], final["memory"])
+                text = bt.format_text(summary, limit)
+                self.assertIn("synthetic.exe+0x2010 (read 0x0)", text)
+                self.assertIn("memory: base=0x0, size=0x10000, state=0x10000", text)
 
     def test_debug_text_is_not_printed(self):
         self.write(self.startup, STARTUP)

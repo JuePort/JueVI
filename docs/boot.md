@@ -1,12 +1,10 @@
 # First boot: the runbook and the two traces
 
-**Status: `--dry-run` and `--init` have been run on the retail executable; `--run` has not.** The package in the
-repository's test corpus does not contain `game_scarlett_master.exe` (RT-5); the dry-run on an executable supplied
-separately maps it and leaves 30 imports unimplemented, and `--init` runs its TLS callbacks and the package DLLs'
-`DllMain`s without an exception
-([`runtime_imports.md`](runtime_imports.md#the-retail-executable-rt-5)), so this page is still the procedure and the
-trace tool for the first boot. The executable's `ws2_32.dll` imports bind to the host's, so run `--run` with the
-network off. Nothing here quotes game data; a real trace stays on the player's machine.
+The repository's test corpus excludes `game_scarlett_master.exe` (RT-5). With a locally supplied package,
+`--dry-run` maps the executable and `--init` runs its TLS callbacks and the package DLLs' `DllMain`s
+([`runtime_imports.md`](runtime_imports.md#the-retail-executable-rt-5)). On the experimental Wine/Vulkan path,
+`--run` has reached the illustrated loading screen ([live test notes](../ESTADO.md)). The executable's `ws2_32.dll`
+imports bind to the host's. Run `--run` with the network off and keep real traces on the player's machine.
 
 ## 1. What the first boot produces
 
@@ -24,6 +22,12 @@ Two traces are written independently:
   and fields are in [`runtime/README.md`](../runtime/README.md) ("Startup trace").
 * **D3D12 trace** (`--trace-d3d12`): one `[d3d12-trace] #<seq> <method> <outcome>` line per call, on stderr. The
   ordinary `[rt]` diagnostics stay separate.
+
+For a long Wine/Vulkan run, start with `--trace FILE` and enable `LEONIDA_VIDEO_PROFILE=1` if you need timings.
+One run with the per-call D3D12 trace stopped at descriptor-heap creation before `PresentX`. A repeat with the
+same inputs and the startup trace alone passed that point. Use the per-call trace for a short, targeted capture.
+For `PresentX`, `#N` counts calls and `shown` counts the frames accepted by the Vulkan swapchain. Match a capture's
+time and source to the trace before treating an increase in either count as evidence of a scene change.
 
 `tools/boot_trace.py` reads both and prints the triage units: modules, unimplemented calls and callers,
 DllMain/TLS results, exceptions with their stack frames, the exit, and the D3D12 calls by outcome and first call
@@ -99,7 +103,9 @@ Read the startup trace first; the first event that is not the expected one is th
    TLS index. The summary shows the address and phase of the last observed TLS callback
    (`last_tls_callback` in JSON). The loader records it before invoking the callback, so the record gives no
    completion result. The loader's own TLS is checked by `run_tiny_game_tls`.
-4. **`exception`** — code, `at`, access/address and the stack frames. The loader's vectored handler only records,
+4. **`exception`** — code, `at`, access/address and the stack frames. When `VirtualQuery` succeeds for an access
+   violation, `memory` records the faulting region's state and, for committed pages, its current protection.
+   These are the values at the time of the query. The loader's vectored handler only records,
    so the process behaviour is the same with or without the trace. When the report reaches `--limit`, it reserves
    the final slot for the last observed exception. The trace also includes handled exceptions, so the last
    observation alone does not establish what caused the run to stop.

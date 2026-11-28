@@ -5,15 +5,15 @@
 //   - With it: MeshShaderTier 1; CreatePipelineState builds an MS + PS PSO and a VS + PS PSO from streams laid out as
 //     d3dx12.h lays them out (each subobject a type and its description, pointer-aligned); streams the PC runtime
 //     refuses (MS with VS, CS with PS, a subobject twice or in two versions, an unknown type, a truncated stream) are E_INVALIDARG, and
-//     state not built yet (an amplification shader, a depth-bounds test) is E_NOTIMPL.
+//     amplification shaders are E_NOTIMPL and depth bounds are ignored by the stream parser.
 //   - Draws: DispatchMesh(2, 2, 1) with root constants (0, 0) and a red tint fills the top-left quadrant;
 //     DispatchMesh(1, 1, 2) moved by (1, -1) with a green tint fills the top half of the bottom-right one, so the
 //     Y and Z counts reach the shader; the stream's VS PSO draws a full-screen triangle through a viewport on the
 //     bottom-left quadrant (yellow). Each pixel is read back and compared.
 //   - A vertex draw with the mesh PSO, and DispatchMesh with the VS one, fail at execution (ReplayResult::
 //     invalid_draw); a mesh grid beyond D3D12's limits fails at Close; an empty grid records nothing.
-//   - A DISPATCH_MESH command signature is created only with the extension; ExecuteIndirect with it records nothing
-//     yet, so its list closes.
+//   - With the extension, ExecuteIndirect with a DISPATCH_MESH signature records nothing yet, so its list closes.
+//   - With a path to ms_draw.comp's SPIR-V, run the direct draw checks on the mesh-compute path with native mesh disabled.
 // The shaders are GLSL written to the translator's contract (test/glsl/ms_draw.mesh, ps_draw.frag, vs_fullscreen.vert).
 // No game data. Set LEONIDA_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 #include "vk_test_device.h"
@@ -97,9 +97,10 @@ D3D12_MESH_SHADER_TIER mesh_tier(ID3D12Device* device) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool mesh_compute = argc == 2;
     vktest::Device d;
-    d.request_mesh_shader = true;
+    d.request_mesh_shader = !mesh_compute;
     const auto device_status = d.initialize();
     if (device_status == vktest::DeviceStatus::unavailable) {
         std::fprintf(stderr, "SKIP: no usable Vulkan 1.3 device\n");
@@ -112,17 +113,27 @@ int main() {
     const auto vs_program = fssm_program({0x56530002, 0xbf810000});
     const auto ms_container = shader_container(ms_program), ps_container = shader_container(ps_program);
     const auto vs_container = shader_container(vs_program);
-    const auto library = std::filesystem::temp_directory_path() / "leonida_mesh_test";
+    const auto library = std::filesystem::temp_directory_path() /
+                         (mesh_compute ? "leonida_mesh_compute_test" : "leonida_mesh_test");
     std::filesystem::create_directories(library);
-    std::filesystem::copy_file(LEONIDA_TEST_MS_SPV, library / "ms_draw.spv", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(mesh_compute ? argv[1] : LEONIDA_TEST_MS_SPV, library / "ms_draw.spv",
+                               std::filesystem::copy_options::overwrite_existing);
     std::filesystem::copy_file(LEONIDA_TEST_PS_SPV, library / "ps_draw.spv", std::filesystem::copy_options::overwrite_existing);
     std::filesystem::copy_file(LEONIDA_TEST_VS_FULLSCREEN_SPV, library / "vs_fullscreen.spv",
                                std::filesystem::copy_options::overwrite_existing);
     {
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"ms_draw\": {\"stage\": \"ms\", \"fssm_sha256\": \"" << leonida::sha256_hex(ms_program)
-              << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"local_size\": [32, 1, 1], "
-                 "\"max_vertices\": 4, \"max_primitives\": 2},\n"
+              << "\", \"bindings\": [], \"local_size\": [32, 1, 1], \"max_vertices\": 4, \"max_primitives\": 2";
+        if (mesh_compute) {
+            index << ", \"push_constant_bytes\": 152, \"mesh_compute\": {\"slot_bytes\": 176, \"vertices\": 16, "
+                     "\"vertex_stride\": 32, \"primitives\": 144, \"primitive_stride\": 16, \"max_vertices\": 4, "
+                     "\"max_primitives\": 2, \"params\": {\"0\": 16}, \"push_constant_bytes\": 152, "
+                     "\"address_dwords\": [36, 37]}";
+        } else {
+            index << ", \"push_constant_bytes\": 144";
+        }
+        index << "},\n"
                  " \"vs_fullscreen\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << leonida::sha256_hex(vs_program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"input_signature\": []},\n"
                  " \"ps_draw\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << leonida::sha256_hex(ps_program)
@@ -171,7 +182,7 @@ int main() {
     const D3D12_SHADER_BYTECODE vs{vs_container.data(), vs_container.size()};
 
     // Without the extension: no tier, and a mesh PSO is refused as not implemented.
-    {
+    if (!mesh_compute) {
         Ref<ID3D12Device> device;
         Ref<ID3D12RootSignature> root;
         EXPECT(make_device(false, device));
@@ -182,15 +193,15 @@ int main() {
         stream.add(TargetsSubobject{.inner = one_target()});
         Ref<ID3D12PipelineState> pso;
         EXPECT(create(device.p, stream, pso) == E_NOTIMPL && !pso.p);
-        // A DISPATCH_MESH command signature is refused the same way.
         const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
         const D3D12_COMMAND_SIGNATURE_DESC mesh_sig{12, 1, &mesh_arg, 0};
         Ref<ID3D12CommandSignature> sig;
-        EXPECT(device->CreateCommandSignature(&mesh_sig, nullptr, IID_PPV_ARGS(&sig.p)) == E_NOTIMPL && !sig.p);
+        EXPECT(SUCCEEDED(device->CreateCommandSignature(&mesh_sig, nullptr, IID_PPV_ARGS(&sig.p))) && sig.p);
+        sig.reset();
         root.reset();
         EXPECT(rt::d3d12_xs::device_proxy_ref_count(device.p) == 1);
     }
-    if (!d.mesh_shader) {
+    if (!mesh_compute && !d.mesh_shader) {
         std::filesystem::remove_all(library);
         std::printf("no VK_EXT_mesh_shader on this device: only the refusal without it was checked\n");
         return 77;
@@ -201,9 +212,10 @@ int main() {
     {
         Ref<ID3D12Device> device;
         Ref<ID3D12RootSignature> root;
-        EXPECT(make_device(true, device));
+        EXPECT(make_device(!mesh_compute, device));
         EXPECT(root_signature(device.p, root));
-        EXPECT(mesh_tier(device.p) == D3D12_MESH_SHADER_TIER_1);
+        EXPECT(mesh_tier(device.p) ==
+               (mesh_compute ? D3D12_MESH_SHADER_TIER_NOT_SUPPORTED : D3D12_MESH_SHADER_TIER_1));
 
         // The PSOs. Every other subobject takes its default: back-face culling, depth test on (no DSV here), no
         // blending, all samples.
@@ -274,7 +286,7 @@ int main() {
         D3D12_DEPTH_STENCIL_DESC1 bounds{};
         bounds.DepthBoundsTestEnable = TRUE;
         bad.add(DepthStencil1Subobject{.inner = bounds});
-        EXPECT(create(device.p, bad, refused) == E_NOTIMPL && !refused.p);
+        EXPECT(SUCCEEDED(create(device.p, bad, refused)) && refused.p);
 
         const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_HEAP_PROPERTIES upload_heap{D3D12_HEAP_TYPE_UPLOAD};
@@ -408,7 +420,7 @@ int main() {
         // A DISPATCH_MESH command signature (D3D12_DISPATCH_MESH_ARGUMENTS, 12 bytes) is created; a stride below its
         // 12 bytes is refused as the PC runtime refuses it. ExecuteIndirect with it records nothing yet (#3777 replays
         // it), so the list still closes.
-        {
+        if (!mesh_compute) {
             const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
             const D3D12_COMMAND_SIGNATURE_DESC mesh_sig{12, 1, &mesh_arg, 0};
             const D3D12_COMMAND_SIGNATURE_DESC short_sig{8, 1, &mesh_arg, 0};
@@ -429,7 +441,7 @@ int main() {
         // shader invocations a draw makes is the driver's (RADV's PSInvocations is not the pixel count), so query
         // 0 is checked against query 2: more of both is the mesh segment's share. Under LEONIDA_VK_VALIDATION=1 the
         // run must stay free of VUID-vkCmdDrawMeshTasksEXT-pipelineStatistics-07076.
-        if (d.pipeline_statistics_query) {
+        if (!mesh_compute && d.pipeline_statistics_query) {
             const D3D12_QUERY_HEAP_DESC statistics_desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 3, 0};
             Ref<ID3D12QueryHeap> statistics;
             EXPECT(SUCCEEDED(device->CreateQueryHeap(&statistics_desc, IID_PPV_ARGS(&statistics.p))));
@@ -499,7 +511,7 @@ int main() {
                    mesh_only.GSInvocations == 0 && mesh_only.GSPrimitives == 0 && mesh_only.HSInvocations == 0 &&
                    mesh_only.DSInvocations == 0 && mesh_only.CSInvocations == 0);
             EXPECT(mesh_only.CInvocations > 0 && mesh_only.PSInvocations > 0);
-        } else {
+        } else if (!mesh_compute) {
             std::printf("pipelineStatisticsQuery not available: the D3D-291 statistics check is skipped\n");
         }
 
@@ -537,7 +549,11 @@ int main() {
         std::fprintf(stderr, "%u validation errors\n", d.validation_errors());
         return 1;
     }
-    std::printf("D3D-29: mesh tier 1; mesh and VS PSOs from pipeline state streams (9 refused as invalid, 2 as not "
+    if (mesh_compute) {
+        std::printf("Mesh as compute: DispatchMesh over X, Y and Z matched all %u pixels\n", size * size);
+        return 0;
+    }
+    std::printf("D3D-29: mesh tier 1; mesh and VS PSOs from pipeline state streams (9 refused as invalid, 1 as not "
                 "implemented); DispatchMesh over X, Y and Z and a stream VS draw matched all %u pixels; wrong-kind "
                 "draws fail at execution, oversized grids at Close; statistics queries around mesh draws resolve\n",
                 size * size);

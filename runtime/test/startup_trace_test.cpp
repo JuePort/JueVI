@@ -50,6 +50,7 @@ constexpr uint32_t kCallerBase = kTextRva + 0x200;  // caller i at kCallerBase +
 constexpr uint32_t kCallRetOffset = 10;             // sub rsp,0x28 (4) + call [rip+disp] (6)
 constexpr uint32_t kFaultRva = kTextRva + 0x220;
 constexpr uint32_t kFaultRegsRva = kTextRva + 0x240;
+constexpr uint32_t kFaultWriteRva = kTextRva + 0x260;
 constexpr const char* kImageName = "trace_image.bin";
 constexpr const char* kDebugText = "leonida trace probe \"quoted\"";
 constexpr const char* kAnsiText = "caf\xe9 probe";  // 0xE9: 'é' in code page 1252, never valid alone in UTF-8
@@ -112,6 +113,9 @@ std::vector<uint8_t> make_image() {
         0xC3                                                         // ret
     };
     std::memcpy(text + (kFaultRegsRva - kTextRva), fault_regs, sizeof fault_regs);
+    const uint8_t fault_write[] = {0x48, 0x89, 0x11,  // mov [rcx], rdx
+                                   0xC3};             // ret
+    std::memcpy(text + (kFaultWriteRva - kTextRva), fault_write, sizeof fault_write);
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     dir.VirtualAddress = kTextRva;
     dir.Size = 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR);
@@ -305,6 +309,7 @@ void test_exception_diagnostics(const fs::path& dir) {
     void* two_pages_raw = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     check(two_pages_raw != nullptr, "VirtualAlloc 2 pages for *rcx probe tests");
     auto* two_pages = static_cast<uint8_t*>(two_pages_raw);
+    const auto allocation_base = reinterpret_cast<uintptr_t>(two_pages_raw);
 
     {
         rt::Loader loader(dir);
@@ -365,6 +370,12 @@ void test_exception_diagnostics(const fs::path& dir) {
         // 7: after scope exit
         check(call_faulting_regs(fault_fn, 0, 0, 0, 0), "post-scope AV caught");
 
+        // 8: a write to a committed page whose protection changed after allocation.
+        check(VirtualProtect(two_pages + 4096, 4096, PAGE_READONLY, &old_prot) != 0,
+              "set PAGE_READONLY on page 1");
+        check(call_faulting_regs(m.base + kFaultWriteRva, reinterpret_cast<uintptr_t>(two_pages + 4096), 1, 0, 0),
+              "write to PAGE_READONLY caught");
+
         if (const auto fn = rt::d3d12_xs::g_slot133_trace_fn.load()) fn("slot133_probe", "\"ok\":true");
     }
     rt::startup_trace::close();
@@ -376,8 +387,8 @@ void test_exception_diagnostics(const fs::path& dir) {
     for (const auto& l : lines) {
         if (l.find("\"kind\":\"exception\"") != std::string::npos) excs.push_back(&l);
     }
-    check(excs.size() == 8, "recorded 8 exception events (got " + std::to_string(excs.size()) + ")");
-    if (excs.size() == 8) {
+    check(excs.size() == 9, "recorded 9 exception events (got " + std::to_string(excs.size()) + ")");
+    if (excs.size() == 9) {
         const std::string expected_tid = "\"tid\":" + std::to_string(GetCurrentThreadId());
         check(has(excs[0], expected_tid), "exception includes tid");
         check(has(excs[0], "\"regs\":{\"rax\":\"0x123456789abcdef0\""), "regs includes exact rax");
@@ -400,6 +411,15 @@ void test_exception_diagnostics(const fs::path& dir) {
         check(has(excs[6], "\"slot133\":{\"arg_mode\":5,\"stage\":\"smoke_stage\",\"va\":\"0x700010000\""),
               "slot133 context emitted while Slot133DiagScope is active");
         check(!has(excs[7], "\"slot133\""), "slot133 context omitted after Slot133DiagScope exit");
+
+        using rt::startup_trace::hex;
+        using rt::startup_trace::quote;
+        const auto readonly = quote(hex(allocation_base + 4096));
+        check(has(excs[8], "\"access\":\"write\",\"address\":" + readonly + ",\"memory\":{\"base\":" + readonly +
+                               ",\"size\":\"0x1000\",\"state\":\"0x1000\",\"allocation_base\":" +
+                               quote(hex(allocation_base)) +
+                               ",\"allocation_protect\":\"0x4\",\"type\":\"0x20000\",\"protect\":\"0x2\"}"),
+              "write AV records the faulting region as committed, private and read-only");
     }
     const std::string* probe = find_line(lines, "slot133_probe");
     check(has(probe, "\"ok\":true"), "slot133 trace hook emitted event while trace open");

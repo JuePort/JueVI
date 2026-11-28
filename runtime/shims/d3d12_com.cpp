@@ -1702,6 +1702,10 @@ public:
     }
 
     bool ok() const { return queue_.ok(); }
+    HRESULT ordered_host_operation(std::function<std::int32_t()> action) {
+        const auto result = queue_.ordered_host_operation(std::move(action));
+        return result ? static_cast<HRESULT>(*result) : E_FAIL;
+    }
     leonida::ReplayResult last_result() {
         // A batch the queue held fails when it is released, after the call returned: the failure is the result.
         if (const auto held = queue_.take_held_failure(); held != leonida::ReplayResult::success) last_result_ = held;
@@ -2183,6 +2187,12 @@ leonida::ReplayResult last_execute_result(ID3D12CommandQueue* queue) {
     if (ID3D12CommandQueue* real = d3d12_xs::queue_proxy_real_queue(queue)) queue = real;  // the Xbox-ABI proxy
     CommandQueue* q = CommandQueue::from(queue);
     return q ? q->last_result() : leonida::ReplayResult::unsupported;
+}
+
+HRESULT ordered_host_operation(ID3D12CommandQueue* queue, std::function<std::int32_t()> action) {
+    if (ID3D12CommandQueue* real = d3d12_xs::queue_proxy_real_queue(queue)) queue = real;
+    auto* q = CommandQueue::from(queue);
+    return q ? q->ordered_host_operation(std::move(action)) : E_NOTIMPL;
 }
 
 bool front_back_stencil_ref(ID3D12GraphicsCommandList8* list, UINT& front, UINT& back) {

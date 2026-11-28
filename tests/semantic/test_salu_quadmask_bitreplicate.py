@@ -7,8 +7,8 @@ RDNA2 ISA SOP1:
 
 Each case translates a synthetic pixel shader with tools/rdna2spirv.py and runs it in
 tests/semantic/spirv_mini_interp.py. Every result word leaves through exp as two 16-bit halves ORed into
-0x40000000, so no export channel is a NaN or denormal pattern that a float round trip could change. A lane-mask
-source or destination stays Unsupported: one invocation holds only its own lane's bit.
+0x40000000, so no export channel is a NaN or denormal pattern that a float round trip could change. The quadmask
+cases also cover rejection of lane masks.
 """
 import os
 import random

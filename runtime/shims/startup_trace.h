@@ -10,6 +10,7 @@
 //   {"seq":6,"t":0.010,"kind":"unimplemented_call","import":"x.dll!Foo","caller":"a.dll+0x3f10"}   (first call only)
 //   {"seq":7,"t":0.011,"kind":"debug_string","text":"..."}
 //   {"seq":8,"t":0.020,"kind":"exception","code":"0xc0000005","at":"a.dll+0x4a00","access":"read","address":"0x0",
+//        "memory":{"base":"0x0","size":"0x10000","state":"0x10000"},
 //        "tid":1234,"regs":{"rax":"0x...","rcx":"0x...","rdx":"0x...","r8":"0x...","r9":"0x...","rsp":"0x...","rbp":"0x..."},
 //        "rcx_qword":"0x...","slot133":{...},"stack":["a.dll+0x4a00","a.dll+0x2210"]}
 //   {"seq":9,"t":0.030,"kind":"exit","code":0}
@@ -251,8 +252,21 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                             ",\"tid\":" + std::to_string(GetCurrentThreadId());
             if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2) {
                 const auto op = r.ExceptionInformation[0];
+                const auto address = r.ExceptionInformation[1];
                 f += ",\"access\":" + quote(op == 0 ? "read" : op == 1 ? "write" : "execute") +
-                     ",\"address\":" + quote(hex(r.ExceptionInformation[1]));
+                     ",\"address\":" + quote(hex(address));
+                MEMORY_BASIC_INFORMATION memory{};
+                if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == sizeof(memory)) {
+                    f += ",\"memory\":{\"base\":" + quote(hex(reinterpret_cast<uintptr_t>(memory.BaseAddress))) +
+                         ",\"size\":" + quote(hex(memory.RegionSize)) + ",\"state\":" + quote(hex(memory.State));
+                    if (memory.State != MEM_FREE) {
+                        f += ",\"allocation_base\":" + quote(hex(reinterpret_cast<uintptr_t>(memory.AllocationBase))) +
+                             ",\"allocation_protect\":" + quote(hex(memory.AllocationProtect)) +
+                             ",\"type\":" + quote(hex(memory.Type));
+                    }
+                    if (memory.State == MEM_COMMIT) f += ",\"protect\":" + quote(hex(memory.Protect));
+                    f += '}';
+                }
             }
             if (r.ExceptionCode == kCppException) f += ",\"cpp\":true";
 #if defined(_M_X64) || defined(__x86_64__)

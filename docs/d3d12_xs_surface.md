@@ -428,7 +428,7 @@ The Windows SDK 10.0.26100.0 has since promoted several of these names:
 | `RSSetDepthBiasX` | `ID3D12GraphicsCommandList9::RSSetDepthBias(FLOAT, FLOAT, FLOAT)` (`d3d12.h:33680`) | SCARAB declares `INT` for the first argument and says "no command-list state to set"; both are wrong for the 26100 header |
 | `OMSetDepthBoundsX` | `ID3D12GraphicsCommandList1::OMSetDepthBounds(FLOAT, FLOAT)` (`d3d12.h:7237`) | a base-D3D12 method; the X variant may add something, but "no PC equivalent" needs proof |
 | `RSSetShadingRateX` | `ID3D12GraphicsCommandList5::RSSetShadingRate(...)` (`d3d12.h:30278`) | same |
-| `DispatchMeshX` | `ID3D12GraphicsCommandList6::DispatchMesh(UINT, UINT, UINT)` (`d3d12.h:31126`) | same |
+| `DispatchMeshX` | `ID3D12GraphicsCommandList6::DispatchMesh(UINT, UINT, UINT)` (`d3d12.h:31126`) | Scarlett's `gen9/d3d12_xs.h` from GDKX 261000 gives `DispatchMeshX` an X count, flags, an indirect-arguments address and a payload address. The PC method takes an XYZ grid. |
 
 The lesson is not that the catalogue is useless; it is that a name with an `X` suffix is not proof
 of a console-only method. Check every name against the SDK version the game was compiled against

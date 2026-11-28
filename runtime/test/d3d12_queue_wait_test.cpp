@@ -29,6 +29,57 @@ bool wait_for(ID3D12Fence* fence, UINT64 value, DWORD timeout_ms = 3000) {
     CloseHandle(event);
     return true;
 }
+
+bool test_ordered_host_operation(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Fence* gate,
+                                 ID3D12Fence* done) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 256;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_HEAP_PROPERTIES upload_heap{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
+    Ref<ID3D12Resource> upload, readback;
+    Ref<ID3D12CommandAllocator> allocator;
+    Ref<ID3D12GraphicsCommandList> before, after;
+    if (FAILED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload.p))) ||
+        FAILED(device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback.p))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.p))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
+                                         IID_PPV_ARGS(&before.p)))) return false;
+    before->CopyBufferRegion(readback.p, 0, upload.p, 0, sizeof(std::uint32_t));
+    if (FAILED(before->Close()) || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator.p, nullptr, IID_PPV_ARGS(&after.p)))) return false;
+    after->CopyBufferRegion(readback.p, sizeof(std::uint32_t), upload.p, 0, sizeof(std::uint32_t));
+    if (FAILED(after->Close())) return false;
+    void* page = nullptr;
+    if (FAILED(upload->Map(0, nullptr, &page))) return false;
+    constexpr std::uint32_t old_page = 0x12345678, new_page = 0xabcdef01;
+    std::memcpy(page, &old_page, sizeof(old_page));
+    if (FAILED(queue->Wait(gate, 3))) return false;
+    ID3D12CommandList* first = before.p;
+    queue->ExecuteCommandLists(1, &first);
+    const auto remap = rt::d3d12::ordered_host_operation(queue, [page] {
+        const auto value = new_page;
+        std::memcpy(page, &value, sizeof(value));
+        return 0;
+    });
+    const bool held = std::memcmp(page, &old_page, sizeof(old_page)) == 0;
+    ID3D12CommandList* second = after.p;
+    queue->ExecuteCommandLists(1, &second);
+    if (FAILED(queue->Signal(done, 2)) || FAILED(gate->Signal(3)) || !wait_for(done, 2)) return false;
+    upload->Unmap(0, nullptr);
+
+    void* result = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &result))) return false;
+    const std::uint32_t expected[] = {old_page, new_page};
+    const bool matched = std::memcmp(result, expected, sizeof(expected)) == 0;
+    readback->Unmap(0, nullptr);
+    return SUCCEEDED(remap) && held && matched;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -74,5 +125,10 @@ int main(int argc, char** argv) {
         std::_Exit(1);
     }
     std::puts("copy/compute and direct/direct Wait-before-Signal completed");
+    if (!test_ordered_host_operation(device.p, direct_a.p, gate_direct.p, done_direct.p)) {
+        std::fputs("ordered host remap did not preserve the bytes seen by the two lists\n", stderr);
+        return 1;
+    }
+    std::puts("the queued lists read the old and new page bytes on either side of the host remap");
     return 0;
 }

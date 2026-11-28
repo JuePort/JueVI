@@ -1532,7 +1532,9 @@ The copies:
   a 32-bit table pointer alike. Without room in the arena it keeps its own memory and is biased like an upload buffer
   (logged once; raise `LEONIDA_ARENA_MB`). An **imported** slot-133 buffer is reached at its device address minus
   `heap_base` (mod 2^64): exact for root arguments, and for a V# only when the driver put the import above the arena
-  (logged once otherwise).
+  (logged once otherwise). The shadow's write-fault handler checks whether another writer already reopened the
+  page under the same lock that the refresh uses to restore read-only protection. This lets concurrent writes
+  retry even if the next refresh has already started when the handler returns.
 - Any **other address in the title's memory** gets a window: the 64 KiB-aligned pages it covers, clipped to the
   title's range, copied into the arena now and before every submission, through the same shadow refresh as slot 133
   (so dirty-page tracking for that refresh applies to both). Windows stay until the device goes, up to
@@ -1546,13 +1548,41 @@ still resolve it through the buffer VA index, which knows slot-133 buffers by th
 the GPU writes into a copy does not reach the title's pages. A pointer the title hides elsewhere (a raw VA inside its
 constant data that a shader dereferences) is not seen by the layer and keeps the title's VA.
 
+Slot 133 textures also return their placement address from `GetGPUVirtualAddress`, including when Vulkan creates
+a separate committed image. The title uses that address to derive the corresponding CPU address and checks that
+the result stays inside its streaming window. The getter leaves the Vulkan image key, the staging allocation and
+the texture's upload path independent of the placement address. `d3d12_draw_test` checks the getter for both
+streamed textures and a render target on the committed fallback.
+
 Explicitly tiled, shader-readable 2D images backed by XMem can be created before their pages are resident.
 XMem advances a page stamp on mapping and on writes through DirectStorage. The Vulkan submission prelude detiles
-fully resident mips whose stamps changed and records their uploads before the draws. A failed submission leaves
-those mips eligible for retry. The submission order follows VIctory's texture refresh approach.
+fully resident mips whose stamps changed and records their uploads before the draws. A short or failed read, a
+changed stamp during the read, or a failed submission leaves the affected mip eligible for retry. The submission
+order follows VIctory's texture refresh approach. Retrying pending uploads follows the same rule as xcl's sparse
+upload path.
 The game reserves a second GPU-only 64 KiB-page window of the same size as its CPU window. Following xcl,
 the runtime pairs those reservations and uses the corresponding CPU offset for an otherwise unbacked GPU mip.
-`d3d12_draw_test` maps the pages after image creation and reads back the updated pixels from Vulkan for both views.
+`d3d12_draw_test` maps the pages after image creation, makes them temporarily unreadable, and verifies the updated
+pixels from Vulkan for both views after restoring access without a new XMem notification.
+
+`CopyPageMappingsBatchX` (queue slot 29 in the older layout and 31 in the newer layout) applies the title's
+streaming page-table updates to XMem windows. It snapshots the source views before remapping and supports
+consecutive pages, repeated pages, unmap and skip ranges. A physical alias is also mirrored into the paired CPU
+window where the title hasn't installed its own mapping. Unmap removes those mirrors with the GPU aliases. The
+Vulkan uploader sees the new mappings through the existing page stamps. The Vulkan queue copies the call's batch
+and range arrays, waits for the earlier work and applies the remap before preparing later command lists. A pending
+fence with no submitted signal holds the remap along with the other queued work. The ABI and mapping behaviour
+were cross-checked against Mandy and xcl. [Microsoft's queue timeline example](https://learn.microsoft.com/en-us/samples/microsoft/xbox-gdk-samples/advancedesram/)
+
+The cumulative `missing_source` count in the page-mapping log covers requested source pages without backing
+in either view. Explicit unmaps contribute to `unmapped` alone. With `LEONIDA_VIDEO_PROFILE=1`, `queue-hold`
+reports deferred operations at counts of 1, 2, 4 and subsequent powers of two. `queue-release` reports operations
+that spent at least 100 ms deferred. These messages cover the runtime's deferred-operation list.
+
+The Scarlett GDK header (`xbox/include/gen9/d3d12_xs.h`) identifies device slot 74 as
+`RegisterPagePoolX(D3D12_GPU_VIRTUAL_ADDRESS, UINT, HANDLE*)`. The shim still acknowledges the call without
+creating a pool handle. The queue's batch copy ABI takes a source virtual address directly, so the page-copy
+counters do not verify the registration contract.
 
 Why not give each buffer its own BDA and set `heap_base = 0`? Because 25,865 of the 26,503 shaders (97.6%)
 truncate descriptor-table pointers to 32 bits, and host BDAs are not guaranteed to be below 4 GB. The arena keeps console VAs low and stable.
@@ -2115,8 +2145,11 @@ The trace will enumerate them.
 
 **Implemented (D3D-29): pipeline state streams, mesh PSOs and `DispatchMesh`.**
 - **Device:** `VK_EXT_mesh_shader` with `meshShader` is enabled where the GPU has it (`VulkanDeviceInfo::mesh_shader`).
-  `taskShader` is not enabled, since the corpus has no amplification shaders. `D3D12_OPTIONS7` reports
-  `MeshShaderTier` 1 only then; without the extension it reports `NOT_SUPPORTED` and mesh PSOs are `E_NOTIMPL`.
+  `taskShader` is not enabled. Amplification subobjects with bytecode are rejected at PSO creation. A local
+  boot of the packaged title reached that rejection even though the earlier shader census found no amplification
+  programs in its inputs. `D3D12_OPTIONS7` reports
+  `MeshShaderTier` 1 only then. With the extension absent, it reports `NOT_SUPPORTED`. Direct mesh PSOs with
+  a `--mesh-compute` translation can still be created through the pipeline stream.
 - **Streams:** `CreatePipelineState` parses the stream in the d3dx12.h layout: a subobject type, then its
   description at that description's alignment, each subobject pointer-aligned.
   - Every type up to `RASTERIZER2` is read.
@@ -2129,14 +2162,18 @@ The trace will enumerate them.
   - `E_NOTIMPL` with a log, for what is not built yet: an AS, a depth-bounds test, separate front and back stencil
     masks, view instancing.
   - `RASTERIZER1`/`2`'s float depth bias is truncated to the integer the PSO path takes, with a log.
-- **Mesh PSO:** the MS (`ms` index entry by FSSM hash) and PS on the mesh stage. It has no vertex input or input
+- A **native mesh PSO** uses the MS (`ms` index entry by FSSM hash) and PS. It has no vertex input or input
   assembly; the input layout, topology type and strip cut are ignored, as D3D12 ignores them for mesh PSOs. Topology
   and strides are not dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065/07066). Creation
   is refused when the index's `max_vertices`/`max_primitives` or the workgroup size exceed the device's
   `VkPhysicalDeviceMeshShaderPropertiesEXT`.
+- A **mesh PSO as compute** binds the GLCompute module from its `mesh_compute` entry and a vertex pipeline that reads
+  the output slot layout. They share the 152-byte push-constant block. For each direct `DispatchMesh`, replay zeros
+  one scratch slot per workgroup, dispatches compute, makes the writes visible to the vertex stage, and draws a
+  triangle list from the slots. The queue recycles the scratch allocation after its submission completes.
 - **`DispatchMesh`:** recorded as a `Draw` with `mesh` set; the thread-group counts go in `count`/`instances`/`first`.
   It takes the same state snapshot as `DrawInstanced`: render targets, root arguments, viewport, scissor, blend
-  factor, stencil references. Replay issues `vkCmdDrawMeshTasksEXT`.
+  factor, stencil references. The native path replays it as `vkCmdDrawMeshTasksEXT`.
   - **Recording errors** (`Close` returns `E_INVALIDARG`): a grid above 65535 per count or 2^22 groups.
   - **Not recorded:** an empty grid.
   - **Execution error** (`ReplayResult::invalid_draw`): a mesh draw with a VS pipeline, or the reverse.
@@ -2145,6 +2182,9 @@ The trace will enumerate them.
   - **The three draws:** a 2×2×1 and a 1×1×2 mesh grid, plus a VS PSO from a stream.
   - **What it doesn't cover:** whether the console flattens a 3D `DispatchMesh` grid the same way. That is an open
     question in `docs/design.md`, "Mesh shaders"; the test shader reads the workgroup ID directly.
+- The `d3d12_mesh_compute` test submits both 3D dispatch grids through `DispatchMesh` with the native
+  mesh extension disabled. It matched all 4,096 pixels on the RX 5500M under Wine with RADV 26.3.1, including the
+  ordinary vertex draw in the same list. Amplification and indirect mesh dispatch remain outside this test.
 
 ### Console rectangle and quad lists
 

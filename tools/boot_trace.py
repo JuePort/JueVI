@@ -157,6 +157,9 @@ def parse_startup(path: str, limit: int = 10) -> dict:
                     "address": event.get("address"),
                     "stack": stack[:8] if isinstance(stack, list) else [],
                 }
+                memory = event.get("memory")
+                if isinstance(memory, dict):
+                    detail["memory"] = memory
                 if len(trace["exceptions"]) < limit:
                     trace["exceptions"].append(detail)
                 else:
@@ -288,6 +291,9 @@ def format_text(summary: dict, limit: int) -> str:
                         detail += f" {exc['address']}"
                     detail += ")"
                 out.append(f"    code {exc['code']} at {exc['at']}{detail}")
+                if exc.get("memory"):
+                    fields = ", ".join(f"{name}={value}" for name, value in exc["memory"].items())
+                    out.append(f"      memory: {fields}")
                 if exc.get("stack"):
                     out.append(f"      stack: {_tail(exc['stack'], limit)}")
         if startup["error"]:
