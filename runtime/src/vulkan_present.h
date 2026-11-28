@@ -164,7 +164,7 @@ public:
                 vk.vkCreateSemaphore(device, &semaphore, nullptr, &frame.acquired) != VK_SUCCESS)
                 return;
         }
-        ok_ = recreate(true, false);
+        ok_ = recreate(true, false) == VK_SUCCESS;
     }
 
     ~VulkanPresenter() {
@@ -216,7 +216,7 @@ public:
     // The blit filters bilinearly, so with a rectangle the outermost texels blend with their neighbours outside it.
     // vsync: FIFO; otherwise MAILBOX or IMMEDIATE when the surface has them. VK_SUCCESS also covers a skipped
     // present (minimised window) and one the surface reported out of date (the swapchain is recreated next time);
-    // VK_ERROR_OUT_OF_DATE_KHR means recreating the swapchain failed, and the next present tries again.
+    // A failed swapchain rebuild returns the Vulkan error. A lost surface is retired and recreated on the next present.
     //
     // A failure after an image was acquired (the blit's submission) is recovered here, so the next present does not
     // wait on a fence nothing will signal: an empty batch takes the acquire semaphore and signals the frame's fence,
@@ -309,7 +309,7 @@ public:
         if (!ok_) return false;
         capture_ = true;
         stale_ = true;
-        if (!recreate(vsync_, swapchain_srgb_, swapchain_hdr_req_) || (swapchain_ && !capture_buffer_)) {
+        if (recreate(vsync_, swapchain_srgb_, swapchain_hdr_req_) != VK_SUCCESS || (swapchain_ && !capture_buffer_)) {
             capture_ = false;
             return false;
         }
@@ -445,7 +445,8 @@ private:
         if (vsync != vsync_ || stale_ || srgb != swapchain_srgb_ || want_hdr != swapchain_hdr_req_) {
             // The swapchain's colour encoding is only recorded once the new swapchain exists, so a failed
             // recreate is tried again at the next present.
-            if (!recreate(vsync, srgb, want_hdr)) return VK_ERROR_OUT_OF_DATE_KHR;
+            if (const VkResult result = recreate(vsync, srgb, want_hdr); result != VK_SUCCESS)
+                return recover_surface(result);
         }
         if (!swapchain_) {  // minimised: try again next frame
             stale_ = true;
@@ -465,19 +466,15 @@ private:
         std::uint32_t image = 0;
         VkResult acquired = acquire(frame.acquired, &image);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
-            if (!recreate(vsync, swapchain_srgb_, swapchain_hdr_req_)) return acquired;
+            if (const VkResult result = recreate(vsync, swapchain_srgb_, swapchain_hdr_req_); result != VK_SUCCESS)
+                return recover_surface(result);
             if (!swapchain_) {  // minimised since the last present: skipped, as above
                 captured_ = false;
                 return VK_SUCCESS;
             }
             acquired = acquire(frame.acquired, &image);
         }
-        if (acquired == VK_ERROR_SURFACE_LOST_KHR) {
-            captured_ = false;  // nothing was acquired, nothing was shown
-            mark_surface_lost();
-            return VK_SUCCESS;
-        }
-        if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return acquired;  // nothing was acquired
+        if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return recover_surface(acquired);
         if (acquired == VK_SUBOPTIMAL_KHR) stale_ = true;
         // An out-of-date retry above may have given the swapchain another extent: the compose target follows it.
         if (planes && !prepare_compose()) return give_back(frame, VK_ERROR_FORMAT_NOT_SUPPORTED);
@@ -659,6 +656,12 @@ private:
     VkResult stop(VkResult failure) {
         ok_ = false;
         return failure;
+    }
+
+    VkResult recover_surface(VkResult result) {
+        if (result != VK_ERROR_SURFACE_LOST_KHR) return result;
+        mark_surface_lost();
+        return VK_SUCCESS;
     }
 
     // The window's surface is dead (VK_ERROR_SURFACE_LOST_KHR): the swapchain that presented into it is retired
@@ -1000,17 +1003,18 @@ private:
     // (Re)creates the swapchain for the surface's current size. A zero-sized surface (minimised) leaves no
     // swapchain and is retried on the next present. Keep the old swapchain until the surface queries succeed and
     // the replacement can be attempted. An incomplete replacement stays stale so the next present tries again.
-    bool recreate(bool vsync, bool srgb, bool hdr = false) {
+    VkResult recreate(bool vsync, bool srgb, bool hdr = false) {
         auto& vk = context_.vk;
         const VkDevice device = context_.device();
+        stale_ = true;  // until this succeeds
         {
             std::lock_guard lock(context_.submit_mutex());
-            vk.vkQueueWaitIdle(queue_);  // the old swapchain's images and semaphores may still be in use
+            if (const VkResult result = vk.vkQueueWaitIdle(queue_); result != VK_SUCCESS) return result;
         }
-        stale_ = true;  // until this succeeds
         tear_mode_ = VK_PRESENT_MODE_MAX_ENUM_KHR;
         VkSurfaceCapabilitiesKHR caps{};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(physical_, surface_, &caps) != VK_SUCCESS) return false;
+        VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(physical_, surface_, &caps);
+        if (result != VK_SUCCESS) return result;
         VkExtent2D extent = caps.currentExtent;
         // When the platform leaves the swapchain extent to the application (0xFFFFFFFF, as on Intel UHD / Win32 WSI),
         // query the window client area or fall back to the last known extent, and clamp to the surface bounds (D3D-165).
@@ -1036,11 +1040,11 @@ private:
             swapchain_hdr_req_ = hdr;
             hdr_active_ = false;
             stale_ = false;
-            return true;
+            return VK_SUCCESS;
         }
         VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (capture_) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if ((caps.supportedUsageFlags & usage) != usage) return false;
+        if ((caps.supportedUsageFlags & usage) != usage) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         // Not used by the presenter itself (it blits or copies into the images), but overlays that hook the swapchain
         // draw their own frame into its images through a framebuffer, which needs COLOR_ATTACHMENT: without it
         // Bandicam's VK_LAYER_bandicam_helper builds framebuffers and image views on images that don't allow it
@@ -1050,11 +1054,13 @@ private:
         if (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
         std::uint32_t count = 0;
-        if (vkGetPhysicalDeviceSurfaceFormatsKHR_(physical_, surface_, &count, nullptr) != VK_SUCCESS || !count)
-            return false;
+        result = vkGetPhysicalDeviceSurfaceFormatsKHR_(physical_, surface_, &count, nullptr);
+        if (result != VK_SUCCESS) return result;
+        if (!count) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         std::vector<VkSurfaceFormatKHR> formats(count);
-        if (vkGetPhysicalDeviceSurfaceFormatsKHR_(physical_, surface_, &count, formats.data()) != VK_SUCCESS || !count)
-            return false;
+        result = vkGetPhysicalDeviceSurfaceFormatsKHR_(physical_, surface_, &count, formats.data());
+        if (result != VK_SUCCESS) return result;
+        if (!count) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         formats.resize(count);
         // An sRGB source wants an sRGB swapchain (the blit decodes and encodes, which cancel); any other source
         // wants UNORM (the bytes go through as they are). BGRA before RGBA, as the surface lists them.
@@ -1100,11 +1106,13 @@ private:
                     break;
                 }
         }
-        if (vkGetPhysicalDeviceSurfacePresentModesKHR_(physical_, surface_, &count, nullptr) != VK_SUCCESS || !count)
-            return false;
+        result = vkGetPhysicalDeviceSurfacePresentModesKHR_(physical_, surface_, &count, nullptr);
+        if (result != VK_SUCCESS) return result;
+        if (!count) return VK_ERROR_INITIALIZATION_FAILED;
         std::vector<VkPresentModeKHR> modes(count);
-        if (vkGetPhysicalDeviceSurfacePresentModesKHR_(physical_, surface_, &count, modes.data()) != VK_SUCCESS || !count)
-            return false;
+        result = vkGetPhysicalDeviceSurfacePresentModesKHR_(physical_, surface_, &count, modes.data());
+        if (result != VK_SUCCESS) return result;
+        if (!count) return VK_ERROR_INITIALIZATION_FAILED;
         modes.resize(count);
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;  // always available
         if (!vsync) {
@@ -1152,25 +1160,29 @@ private:
             std::lock_guard lock(context_.submit_mutex());
             release(old);  // retired by the creation attempt, whether or not it succeeded
         }
-        if (created != VK_SUCCESS) return false;
+        if (created != VK_SUCCESS) return created;
 
         std::vector<VkImage> images;
         std::vector<VkSemaphore> ready;
-        const auto discard = [&] {
+        const auto discard = [&](VkResult error) {
             for (VkSemaphore semaphore : ready) vk.vkDestroySemaphore(device, semaphore, nullptr);
             // The WSI implementation may block on the device here too.
             std::lock_guard lock(context_.submit_mutex());
             vkDestroySwapchainKHR_(device, fresh, nullptr);
-            return false;
+            return error;
         };
-        if (vkGetSwapchainImagesKHR_(device, fresh, &count, nullptr) != VK_SUCCESS || !count) return discard();
+        result = vkGetSwapchainImagesKHR_(device, fresh, &count, nullptr);
+        if (result != VK_SUCCESS) return discard(result);
+        if (!count) return discard(VK_ERROR_INITIALIZATION_FAILED);
         images.resize(count);
-        if (vkGetSwapchainImagesKHR_(device, fresh, &count, images.data()) != VK_SUCCESS) return discard();
+        result = vkGetSwapchainImagesKHR_(device, fresh, &count, images.data());
+        if (result != VK_SUCCESS) return discard(result);
         images.resize(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             VkSemaphore semaphore = VK_NULL_HANDLE;
-            if (vk.vkCreateSemaphore(device, &semaphore_info, nullptr, &semaphore) != VK_SUCCESS) return discard();
+            result = vk.vkCreateSemaphore(device, &semaphore_info, nullptr, &semaphore);
+            if (result != VK_SUCCESS) return discard(result);
             ready.push_back(semaphore);
         }
         swapchain_ = fresh;
@@ -1189,13 +1201,14 @@ private:
                                     format_ == VK_FORMAT_B8G8R8A8_SRGB || format_ == VK_FORMAT_R8G8B8A8_SRGB ||
                                     format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                                     format_ == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
-            if (!four_bytes || !make_capture_buffer()) return false;
+            if (!four_bytes) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            if (!make_capture_buffer()) return VK_ERROR_INITIALIZATION_FAILED;
         }
         vsync_ = vsync;
         swapchain_srgb_ = srgb;
         swapchain_hdr_req_ = hdr;
         stale_ = false;
-        return true;
+        return VK_SUCCESS;
     }
 
 #ifdef LEONIDA_SWAPCHAIN_MAINTENANCE1

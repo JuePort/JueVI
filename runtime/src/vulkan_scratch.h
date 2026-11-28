@@ -23,9 +23,9 @@ public:
     // A device-local allocation for a chunk; null on failure.
     using Allocate = std::function<VkDeviceMemory(const VkMemoryRequirements&)>;
 
-    ScratchBuffers(PFN_vkGetDeviceProcAddr get, VkDevice device, Allocate allocate)
-        : device_(device), allocate_(std::move(allocate)) {
-        loaded_ = vk_.load(get, device);
+    ScratchBuffers(PFN_vkGetDeviceProcAddr get, VkDevice device, Allocate allocate, bool device_address = false)
+        : device_(device), allocate_(std::move(allocate)), device_address_(device_address) {
+        loaded_ = vk_.load(get, device, device_address);
     }
 
     ~ScratchBuffers() {
@@ -41,16 +41,18 @@ public:
 
     bool loaded() const { return loaded_; }
 
-    // `bytes` of transfer scratch for the next submission, at a 256-byte aligned offset (more than any copy needs).
-    bool get(std::uint64_t bytes, VkBuffer& buffer, VkDeviceSize& offset) {
+    // `bytes` of transfer (or mesh-compute output) scratch for the next submission, at a 256-byte aligned offset.
+    // Request a device address only when this ScratchBuffers was created with device_address = true.
+    bool get(std::uint64_t bytes, VkBuffer& buffer, VkDeviceSize& offset, VkDeviceAddress* address = nullptr) {
         constexpr VkDeviceSize alignment = 256, minimum = 4u << 20;
-        if (!loaded_ || !bytes) return false;
+        if (!loaded_ || !bytes || (address && !device_address_)) return false;
         for (auto& chunk : current_.chunks) {
             const VkDeviceSize start = (chunk.used + alignment - 1) / alignment * alignment;
             if (start <= chunk.size && bytes <= chunk.size - start) {
                 chunk.used = start + bytes;
                 buffer = chunk.buffer;
                 offset = start;
+                if (address) *address = chunk.address + start;
                 return true;
             }
         }
@@ -65,6 +67,7 @@ public:
         chunk.used = bytes;
         buffer = chunk.buffer;
         offset = 0;
+        if (address) *address = chunk.address;
         current_.chunks.push_back(chunk);
         return true;
     }
@@ -118,6 +121,7 @@ private:
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize size = 0, used = 0;
+        VkDeviceAddress address = 0;
     };
     struct Batch {
         std::vector<Chunk> chunks;
@@ -130,10 +134,12 @@ private:
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkFreeMemory) \
     X(vkGetSemaphoreCounterValue) X(vkDeviceWaitIdle)
 #define LEONIDA_SCRATCH_MEMBER(name) PFN_##name name = nullptr;
+        PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
+
         LEONIDA_SCRATCH_FUNCTIONS(LEONIDA_SCRATCH_MEMBER)
 #undef LEONIDA_SCRATCH_MEMBER
 
-        bool load(PFN_vkGetDeviceProcAddr get, VkDevice device) {
+        bool load(PFN_vkGetDeviceProcAddr get, VkDevice device, bool device_address) {
             bool all = true;
 #define LEONIDA_SCRATCH_LOAD(name)                              \
     name = reinterpret_cast<PFN_##name>(get(device, #name));    \
@@ -141,6 +147,11 @@ private:
             LEONIDA_SCRATCH_FUNCTIONS(LEONIDA_SCRATCH_LOAD)
 #undef LEONIDA_SCRATCH_LOAD
 #undef LEONIDA_SCRATCH_FUNCTIONS
+            if (device_address) {
+                vkGetBufferDeviceAddress =
+                    reinterpret_cast<PFN_vkGetBufferDeviceAddress>(get(device, "vkGetBufferDeviceAddress"));
+                all = all && vkGetBufferDeviceAddress != nullptr;
+            }
             return all;
         }
     };
@@ -149,6 +160,8 @@ private:
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = size;
         info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (device_address_)
+            info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         if (vk_.vkCreateBuffer(device_, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
         VkMemoryRequirements requirements{};
         vk_.vkGetBufferMemoryRequirements(device_, out.buffer, &requirements);
@@ -156,6 +169,15 @@ private:
         if (!out.memory || vk_.vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
             destroy(out);
             return false;
+        }
+        if (device_address_) {
+            VkBufferDeviceAddressInfo addr{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            addr.buffer = out.buffer;
+            out.address = vk_.vkGetBufferDeviceAddress(device_, &addr);
+            if (!out.address) {
+                destroy(out);
+                return false;
+            }
         }
         out.size = size;
         return true;
@@ -173,6 +195,7 @@ private:
     VkDevice device_;
     Allocate allocate_;
     Functions vk_;
+    bool device_address_ = false;
     bool loaded_ = false;
     Batch current_;               // handed out, not yet submitted
     std::vector<Batch> retired_;  // submitted, waiting for the GPU

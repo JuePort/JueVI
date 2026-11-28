@@ -34,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1445,9 +1446,10 @@ public:
 
     // Copies the replay stages through a buffer (depth <-> colour, vulkan_replay.h) take device-local scratch from
     // `allocate`. Without this such a copy is refused as unsupported.
-    void enable_copy_scratch(PFN_vkGetDeviceProcAddr get, ScratchBuffers::Allocate allocate) {
+    void enable_copy_scratch(PFN_vkGetDeviceProcAddr get, ScratchBuffers::Allocate allocate,
+                             bool device_address = false) {
         std::unique_lock lock(resource_mutex_);
-        scratch_ = std::make_unique<ScratchBuffers>(get, device_, std::move(allocate));
+        scratch_ = std::make_unique<ScratchBuffers>(get, device_, std::move(allocate), device_address);
         if (!scratch_->loaded()) scratch_.reset();
     }
 
@@ -2065,6 +2067,21 @@ public:
         }
     }
 
+    // A host page-table change must follow earlier GPU reads and precede preparation of later lists.
+    std::optional<std::int32_t> ordered_host_operation(std::function<std::int32_t()> action) {
+        {
+            std::lock_guard state(state_mutex_);
+            if (context_.is_device_lost()) return std::nullopt;
+            if (!must_hold()) return run_host_operation(action);
+            Deferred op;
+            op.kind = Deferred::Kind::host;
+            op.action = std::move(action);
+            hold(std::move(op));
+        }
+        context_.holds().pump_ready();
+        return 0;
+    }
+
     // The first failure of a held ExecuteCommandLists since the last call (what the call would have returned had it
     // not been held), or success. A Signal behind a failed batch still signals, as when the failure is not held: the
     // work did not run, the application is told here and on stderr, and nothing waits forever.
@@ -2320,14 +2337,22 @@ private:
             }
         }
         if (context_.scratch_) {
-            replay.copy_scratch = [this, &tracker_lock, &scratch_guard](VkDeviceSize bytes, VkBuffer& buffer,
-                                                                        VkDeviceSize& offset) {
+            const auto get_scratch = [this, &tracker_lock, &scratch_guard](VkDeviceSize bytes, VkBuffer& buffer,
+                                                                          VkDeviceSize& offset,
+                                                                          VkDeviceAddress* address) {
                 if (!tracker_lock.owns_lock()) tracker_lock.lock();
                 if (!scratch_guard.active) {
                     context_.scratch_->collect();
                     scratch_guard.active = true;
                 }
-                return context_.scratch_->get(bytes, buffer, offset);
+                return context_.scratch_->get(bytes, buffer, offset, address);
+            };
+            replay.copy_scratch = [get_scratch](VkDeviceSize bytes, VkBuffer& buffer, VkDeviceSize& offset) {
+                return get_scratch(bytes, buffer, offset, nullptr);
+            };
+            replay.mesh_scratch = [get_scratch](VkDeviceSize bytes, VkBuffer& buffer, VkDeviceSize& offset,
+                                                 VkDeviceAddress& address) {
+                return get_scratch(bytes, buffer, offset, &address);
             };
         }
         if (kind_ != QueueKind::copy && context_.counted_dispatch_) {
@@ -2701,7 +2726,7 @@ private:
 
     // One held operation, with the waits that were pending when it was asked for.
     struct Deferred {
-        enum class Kind : std::uint8_t { batch, signal, marker };
+        enum class Kind : std::uint8_t { batch, signal, marker, host };
         Kind kind = Kind::batch;
         std::uint64_t seq = 0;  // QueueHolds::next_seq(): the order operations were held in, across queues
         std::vector<VkSemaphore> waits;
@@ -2711,6 +2736,7 @@ private:
         std::uint64_t value = 0;
         DebugMarker::Kind marker_kind = DebugMarker::Kind::set;  // marker
         std::string label;
+        std::function<std::int32_t()> action;
         // Alive until the operation has run: the fences it waits on and signals, the pipeline states and root
         // signatures of the lists (the application may release them right after the call).
         std::vector<std::shared_ptr<void>> pins;
@@ -2770,6 +2796,28 @@ private:
         }
         held_.push_back(std::move(op));
         context_.holds().held_changed(1);
+        static const bool profile = std::getenv("LEONIDA_VIDEO_PROFILE") != nullptr;
+        if (profile) {
+            const auto count = ++hold_samples_;
+            if ((count & (count - 1)) == 0)
+                std::fprintf(stderr, "[rt] profile: queue-hold queue=%p count=%llu depth=%zu oldest=%llu\n",
+                             static_cast<void*>(this), static_cast<unsigned long long>(count), held_.size(),
+                             static_cast<unsigned long long>(held_.front().seq));
+        }
+    }
+
+    std::optional<std::int32_t> run_host_operation(const std::function<std::int32_t()>& action) {
+        if (!waits_.empty() && !submit(VK_NULL_HANDLE, VK_NULL_HANDLE, 0)) return std::nullopt;
+        if (submitted_) {
+            VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wait.semaphoreCount = 1;
+            wait.pSemaphores = &progress_;
+            wait.pValues = &submitted_;
+            const auto result = context_.vk.vkWaitSemaphores(context_.device(), &wait, UINT64_MAX);
+            if (result == VK_ERROR_DEVICE_LOST) context_.mark_device_lost();
+            if (result != VK_SUCCESS) return std::nullopt;
+        }
+        return action();
     }
 
     // Runs one held operation as the call would have, with its own waits and none of the ones queued since.
@@ -2805,6 +2853,13 @@ private:
         case Deferred::Kind::marker:
             marker_now(op.marker_kind, op.label.c_str());
             break;
+        case Deferred::Kind::host: {
+            const auto result = run_host_operation(op.action);
+            if (!result || *result < 0)
+                std::fprintf(stderr, "[rt] d3d12: a held host queue operation failed (0x%08x)\n",
+                             static_cast<unsigned>(result.value_or(-1)));
+            break;
+        }
         }
         retire_pins(op.pins, submitted_);  // the fence it signals, the pipeline states: until its submission is done
         waits_.insert(waits_.end(), later_waits.begin(), later_waits.end());
@@ -2816,6 +2871,8 @@ private:
 
     // Holder: called by the thread whose Signal made a held operation ready (never with a queue lock held).
     bool release_ready() override {
+        using Clock = std::chrono::steady_clock;
+        static const bool profile = std::getenv("LEONIDA_VIDEO_PROFILE") != nullptr;
         std::vector<std::shared_ptr<void>> retired;
         bool released = false;
         {
@@ -2824,7 +2881,19 @@ private:
                 Deferred op = std::move(held_.front());
                 held_.pop_front();
                 context_.holds().held_changed(-1);
-                if (!context_.is_device_lost()) run(op);
+                if (!context_.is_device_lost()) {
+                    const auto start = profile ? Clock::now() : Clock::time_point{};
+                    run(op);
+                    if (profile) {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+                        if (elapsed.count() >= 100)
+                            std::fprintf(stderr,
+                                         "[rt] profile: queue-release queue=%p seq=%llu kind=%u ms=%lld remaining=%zu\n",
+                                         static_cast<void*>(this), static_cast<unsigned long long>(op.seq),
+                                         static_cast<unsigned>(op.kind), static_cast<long long>(elapsed.count()),
+                                         held_.size());
+                    }
+                }
                 released = true;
             }
             drain_pins(retired);
@@ -3241,6 +3310,7 @@ private:
     // guards the members above that execute, signal, wait and marker touch.
     std::mutex state_mutex_;
     std::deque<Deferred> held_;
+    std::uint64_t hold_samples_ = 0;
     std::vector<std::shared_ptr<void>> wait_pins_;     // keep the fences of waits_ alive
     std::vector<std::shared_ptr<void>> retired_pins_;  // released by the caller once state_mutex_ is dropped
     struct TicketedPin {

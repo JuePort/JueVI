@@ -28,7 +28,7 @@ namespace {
 
 using XMemAllocFn = void*(__stdcall*)(size_t, uint64_t);
 using XMemFreeFn = void(__stdcall*)(void*, uint64_t);
-using XMemVirtualQueryFn = SIZE_T(__stdcall*)(HANDLE, const void*, void*);
+using XMemVirtualQueryFn = BOOL(WINAPI*)(HANDLE, const void*, void*);
 // BOOL XMemGetWorkingSetStatistics(UINT32 kind, stats*): the FSR DLL passes kind 0x20000001 at every call site.
 using XMemGetWorkingSetStatisticsFn = BOOL(__stdcall*)(uint32_t, void*);
 using XMemVirtualAllocFn = void*(WINAPI*)(void*, SIZE_T, DWORD, ULONGLONG, DWORD);
@@ -42,7 +42,7 @@ using XMemIsToolsMemAvailableFn = BOOL(WINAPI*)();
 using XMemAllocatePhysicalPagesFn = BOOL(WINAPI*)(uint64_t, uint64_t*, uint64_t*);
 using XMemFreePhysicalPagesFn = BOOL(WINAPI*)(uint64_t, const uint64_t*);
 using XMemMapPhysicalPagesFn = void*(WINAPI*)(void*, uint64_t, const uint64_t*);
-using XMemMapPhysicalPagesScatterFn = BOOL(WINAPI*)(void* const*, uint32_t, const uint64_t*);
+using XMemMapPhysicalPagesScatterFn = BOOL(WINAPI*)(void* const*, uint64_t, const uint64_t*);
 constexpr uint32_t kMeasuredKind = 0x20000001;
 constexpr DWORD kXmemLargePages = 0x20000000;
 constexpr DWORD kXmem64kPages = 0x20400000;
@@ -142,8 +142,8 @@ void test_virtual_query(XMemVirtualQueryFn query) {
 
     alignas(64) uint8_t out[64];
     std::memset(out, 0xa5, sizeof(out));
-    const SIZE_T written = query(GetCurrentProcess(), local_address, out);
-    check(written != 0, "XMemVirtualQuery(current process, stack local) returns non-zero");
+    const BOOL written = query(GetCurrentProcess(), local_address, out);
+    check(written == TRUE, "XMemVirtualQuery(current process, stack local) returns TRUE");
 
     MEMORY_BASIC_INFORMATION info{};
     std::memcpy(&info, out, sizeof(info));
@@ -170,8 +170,8 @@ void test_virtual_query(XMemVirtualQueryFn query) {
     // Address 1 is queryable (it falls in the free region starting at 0), so use a non-canonical address that
     // VirtualQueryEx rejects.
     const void* const unmappable = reinterpret_cast<const void*>(~static_cast<uintptr_t>(0));
-    const SIZE_T bad = query(GetCurrentProcess(), unmappable, bad_out);
-    check(bad == 0, "XMemVirtualQuery on an invalid address returns 0 without crashing");
+    const BOOL bad = query(GetCurrentProcess(), unmappable, bad_out);
+    check(bad == FALSE, "XMemVirtualQuery on an invalid address returns FALSE without crashing");
 }
 
 void test_virtual_alloc(XMemVirtualAllocFn virtual_alloc, XMemGetWriteWatchFn get_write_watch,
@@ -397,6 +397,58 @@ void test_physical_pages(const PhysicalApi& api) {
         kept &= page_holds(second + i * kPage64k, 0x1000u * static_cast<uint32_t>(kPages - i));
     }
     check(kept, "a physical page keeps its contents across unmap and remap");
+
+    {
+        namespace xmem = rt::xmem;
+        const auto pool = reinterpret_cast<uintptr_t>(second);
+        auto* cpu_texture = static_cast<uint8_t*>(api.virtual_alloc(nullptr, kPages * kPage64k,
+            MEM_RESERVE | kXmem64kPages, 0x21, PAGE_READWRITE));
+        auto* texture = static_cast<uint8_t*>(api.virtual_alloc(nullptr, kPages * kPage64k,
+            MEM_RESERVE | kXmem64kPages, 0x3, PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS));
+        check(cpu_texture && texture, "reserve paired CPU and GPU views for CopyPageMappingsBatchX");
+        if (cpu_texture && texture) {
+            const auto destination = reinterpret_cast<uintptr_t>(texture);
+            const auto owner = api.map(cpu_texture + kPage64k, 1, pages);
+            check(owner == cpu_texture + kPage64k, "map a CPU page owned by the title before the queue remap");
+            const xmem::PageRange ranges[] = {{0, 1, 1}, {1, 0, 2}, {3, 0, 1}};
+            const xmem::PageBatch batch{destination, 3, ranges};
+            const auto mapped = xmem::copy_page_mappings(1, &batch, pool, kPages, 0);
+            check(mapped == S_OK, "CopyPageMappingsBatchX maps consecutive and repeated pool pages");
+            if (mapped == S_OK) {
+                check(page_holds(texture, 0x3000u) && page_holds(texture + kPage64k, 0x4000u) &&
+                      page_holds(texture + 2 * kPage64k, 0x4000u) && reserved_only(texture + 3 * kPage64k),
+                      "the mapped GPU view exposes pool bytes and keeps skipped pages reserved");
+                check(leonida::physical_texture_pages::resident_stamp(destination, 3 * kPage64k) != 0,
+                      "texture uploads can see the new page mappings");
+                check(page_holds(cpu_texture, 0x3000u) && page_holds(cpu_texture + 2 * kPage64k, 0x4000u) &&
+                      owner && page_holds(cpu_texture + kPage64k, 0x1000u),
+                      "the queue fills the paired CPU view and keeps the title's own page");
+                const xmem::PageRange invalid[] = {{2, 0, 1}, {0, 3, 2}};
+                const xmem::PageBatch invalid_batch{destination, 2, invalid};
+                check(xmem::copy_page_mappings(1, &invalid_batch, pool, kPages, 0) == E_INVALIDARG &&
+                      page_holds(texture, 0x3000u), "invalid pool range leaves earlier destinations intact");
+                const auto cpu_address = reinterpret_cast<uintptr_t>(cpu_texture);
+                const auto prior_stamp = leonida::physical_texture_pages::resident_stamp(cpu_address, 1);
+                constexpr uint32_t updated = 0x12345678;
+                const auto write = [](void*, void* data, size_t bytes, size_t) -> HRESULT {
+                    const uint32_t value = updated;
+                    std::memcpy(data, &value, bytes);
+                    return S_OK;
+                };
+                check(xmem::access_physical_pages(&pages[2], 1, sizeof(updated), sizeof(updated), write, nullptr) == S_OK &&
+                      read_u32(texture, sizeof(updated)) == updated && read_u32(cpu_texture, sizeof(updated)) == updated &&
+                      leonida::physical_texture_pages::resident_stamp(cpu_address, 1) > prior_stamp,
+                      "a DirectStorage-style physical write updates the GPU alias and CPU mirror");
+                const xmem::PageRange unmap{2, 0, kPages};
+                const xmem::PageBatch unmap_batch{destination, 1, &unmap};
+                check(xmem::copy_page_mappings(1, &unmap_batch, pool, kPages, 0) == S_OK &&
+                      reserved_only(texture) && page_holds(second, 0x4000u) && reserved_only(cpu_texture) &&
+                      owner && page_holds(cpu_texture + kPage64k, 0x1000u),
+                      "unmapping removes the CPU mirrors and keeps the pool and the title's CPU page");
+            }
+            api.map(cpu_texture + kPage64k, 1, nullptr);
+        }
+    }
 
     // One page mapped at two addresses is one memory.
     check(api.map(window, 1, &pages[0]) == window, "a page already mapped elsewhere maps again");

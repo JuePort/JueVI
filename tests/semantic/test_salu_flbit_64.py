@@ -125,7 +125,7 @@ class Flbit64Tests(unittest.TestCase):
 
     def test_lane_mask_source_is_rejected(self):
         with self.assertRaises(rdna2spirv.Unsupported):
-            run_lines(["s_flbit_i32_b64 s0, exec"])
+            run_lines(["s_flbit_i32_i64 s0, exec"])
 
 
 if __name__ == "__main__":

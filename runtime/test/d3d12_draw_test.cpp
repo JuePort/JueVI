@@ -473,6 +473,15 @@ int main() {
             inner, page, streamed_desc, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, IID_PPV_ARGS(&streamed.p))));
         EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(
             inner, gpu_view, streamed_desc, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, IID_PPV_ARGS(&mirrored.p))));
+        EXPECT(streamed->GetGPUVirtualAddress() == page_address);
+        EXPECT(mirrored->GetGPUVirtualAddress() == gpu_address);
+        Ref<ID3D12Resource> gpu_written;
+        D3D12_RESOURCE_DESC gpu_written_desc = streamed_desc;
+        gpu_written_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(
+            inner, gpu_view, gpu_written_desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, IID_PPV_ARGS(&gpu_written.p))));
+        EXPECT(gpu_written->GetGPUVirtualAddress() == gpu_address);
+        gpu_written.reset();
         EXPECT(VirtualAlloc(page, page_size, MEM_COMMIT, PAGE_READWRITE) == page);
         leonida::gfx10::PlaneLayout tiled{};
         EXPECT(leonida::gfx10::build_plane_layout(leonida::gfx10::kDim2D, size, size, 1, 1, 4, 1, 1, 5, tiled));
@@ -506,9 +515,19 @@ int main() {
         list->ResourceBarrier(1, &to_copy);
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         EXPECT(list->Close() == S_OK);
+        // A transiently unreadable mapped page must be retried even without a new XMem notification.
+        DWORD old_protection = 0;
+        EXPECT(VirtualProtect(page, page_size, PAGE_NOACCESS, &old_protection));
+        const auto mapped_epoch = physical::epoch();
         queue->ExecuteCommandLists(1, lists);
         EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::success);
         EXPECT(SUCCEEDED(queue->Signal(fence.p, 2)) && SUCCEEDED(fence->SetEventOnCompletion(2, nullptr)));
+        DWORD ignored_protection = 0;
+        EXPECT(VirtualProtect(page, page_size, old_protection, &ignored_protection));
+        EXPECT(physical::epoch() == mapped_epoch);
+        queue->ExecuteCommandLists(1, lists);
+        EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::success);
+        EXPECT(SUCCEEDED(queue->Signal(fence.p, 3)) && SUCCEEDED(fence->SetEventOnCompletion(3, nullptr)));
         std::memcpy(second_pixels.data(), mapped, second_pixels.size());
         std::vector<std::uint8_t> streamed_pixels(expected_stream.size());
         EXPECT(SUCCEEDED(streamed->ReadFromSubresource(streamed_pixels.data(), size * 4, 0, 0, nullptr)));
@@ -565,7 +584,7 @@ int main() {
             EXPECT(list->Close() == S_OK);
             queue->ExecuteCommandLists(1, lists);
             EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::success);
-            EXPECT(SUCCEEDED(queue->Signal(fence.p, 3)) && SUCCEEDED(fence->SetEventOnCompletion(3, nullptr)));
+            EXPECT(SUCCEEDED(queue->Signal(fence.p, 4)) && SUCCEEDED(fence->SetEventOnCompletion(4, nullptr)));
             std::memcpy(logic_pixels.data(), mapped, logic_pixels.size());
         }
 

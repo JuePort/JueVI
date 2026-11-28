@@ -312,20 +312,24 @@ public:
         ReleaseSRWLockExclusive(&lock_);
     }
 
-    // From the fault handler: a write to `address`, inside this range, faulted. When the page is one this tracker
-    // made read-only, the 64 KiB around it that it protected are read-write again: true, the write can be retried.
-    bool reopen(std::uintptr_t address) {
+    // From the fault handler: retry a write once this tracker has reopened its page, or if another writer already did.
+    bool retry_write_fault(std::uintptr_t address) {
         AcquireSRWLockExclusive(&lock_);
         const std::size_t index = (address - first_) / kPage;
-        bool ours = (state_[index] & kProtected) != 0;
-        if (ours) {
+        bool retry = false;
+        if (state_[index] & kProtected) {
             const std::uintptr_t block = address & ~(kBlock - 1);
             reopen_locked(std::max(block, first_), std::min(block + kBlock, last_));
-            ours = !(state_[index] & kProtected);
+            retry = !(state_[index] & kProtected);
             faults_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            // A second writer may have reopened this page. Check before refresh can make it read-only again.
+            MEMORY_BASIC_INFORMATION region{};
+            retry = VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) &&
+                    classify(region) == Kind::writable;
         }
         ReleaseSRWLockExclusive(&lock_);
-        return ours;
+        return retry;
     }
 
 private:
@@ -445,24 +449,12 @@ LONG CALLBACK shadow_write_fault(EXCEPTION_POINTERS* info) {
         record->ExceptionInformation[0] != 1)
         return EXCEPTION_CONTINUE_SEARCH;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
-    bool inside = false, reopened = false;
+    bool retry = false;
     AcquireSRWLockShared(&g_shadow_pages_lock);
     for (ShadowPages* pages : shadow_pages_list())
-        if (pages->contains(address)) {
-            inside = true;
-            reopened |= pages->reopen(address);
-        }
+        if (pages->contains(address)) retry |= pages->retry_write_fault(address);
     ReleaseSRWLockShared(&g_shadow_pages_lock);
-    if (reopened) return EXCEPTION_CONTINUE_EXECUTION;
-    if (inside) {
-        // Another thread's fault reopened the page between this write and the handler: retry.
-        MEMORY_BASIC_INFORMATION region{};
-        if (VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) &&
-            region.State == MEM_COMMIT && !(region.Protect & PAGE_GUARD) &&
-            ((region.Protect & 0xff) == PAGE_READWRITE || (region.Protect & 0xff) == PAGE_EXECUTE_READWRITE))
-            return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
+    return retry ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
 // leonida::kernel_writes' opener: a file shim is about to let the kernel write [from, to).
@@ -3151,10 +3143,10 @@ public:
 
     // D3D12 answers only for committed and placed resources (E_INVALIDARG for reserved ones, measured on the PC
     // runtime).
-    // Buffers only, as on D3D12; textures have no GPU VA (images are reached through descriptors). An acceleration
-    // structure reports its real device address (instance descriptors and builds hand it to the driver); other
-    // buffers report their console VA into the GPU address arena.
+    // A texture placed through Xbox slot 133 reports the address supplied by the title. The Vulkan image and
+    // staging memory have separate lifetimes. An acceleration structure reports its real device address.
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override {
+        if (placed_texture_va_) return placed_texture_va_;
         if (accel_) return gpu_va_;
         if (va_) return va_;
         if (image_) {
@@ -3181,6 +3173,10 @@ public:
             return va_;
         }
         return 0;
+    }
+
+    void set_placed_texture_address(const void* address) {
+        if (image_) placed_texture_va_ = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(address);
     }
 
     //
@@ -3294,7 +3290,7 @@ public:
         UINT subresource;
         UINT width, height, row_pitch;
         std::vector<std::uint8_t> bytes;
-        std::uint64_t tiled_stamp = 0, tiled_epoch = 0;
+        std::uint64_t tiled_stamp = 0;
     };
 
     void track_tiled_backing(void* address, leonida::gfx10::PlaneLayout layout) {
@@ -3326,7 +3322,6 @@ public:
         std::lock_guard lock(cpu_maps_mutex_);
         if (upload.tiled_stamp) {
             tiled_backing_->uploaded[upload.subresource] = upload.tiled_stamp;
-            tiled_backing_->examined = upload.tiled_epoch;
         } else {
             cpu_maps_.at(upload.subresource).uploaded = std::move(upload.bytes);
         }
@@ -3364,6 +3359,7 @@ private:
         const auto epoch = leonida::physical_texture_pages::epoch();
         if (backing.examined == epoch) return;
         const auto first_upload = uploads.size();
+        bool retry = false;
         const auto& pl = backing.layout;
         std::vector<std::uint8_t> tiled;
         for (UINT s = 0; s < pl.slices; ++s) {
@@ -3395,16 +3391,23 @@ private:
                 const UINT pitch = (static_cast<UINT>(r.row_bytes) + align - 1) & ~(align - 1);
                 const auto linear_size = std::size_t(pitch) * r.rows;
                 tiled.resize(bytes);
-                if (!copy_guarded(tiled.data(), reinterpret_cast<const std::uint8_t*>(source), bytes, false) ||
-                    leonida::physical_texture_pages::resident_stamp(source, bytes) != stamp) continue;
+                // A mapping can become unreadable after its stamp was sampled. Wine can let a memcpy fault escape.
+                SIZE_T copied = 0;
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(source), tiled.data(),
+                                       bytes, &copied) || copied != bytes ||
+                    leonida::physical_texture_pages::resident_stamp(source, bytes) != stamp) {
+                    retry = true;
+                    continue;
+                }
                 MappedUpload upload{this, subresource, r.box.right, r.box.bottom, pitch,
-                                    std::vector<std::uint8_t>(linear_size), stamp, epoch};
+                                    std::vector<std::uint8_t>(linear_size), stamp};
                 if (pl.copy_subresource(true, tiled.data(), upload.bytes.data(), m, s, pitch, 0, origin) ==
                     leonida::gfx10::CopyStatus::ok)
                     uploads.push_back(std::move(upload));
             }
         }
-        if (first_upload == uploads.size()) backing.examined = epoch;
+        // A successful copy of one mip cannot settle the resource if another mip still needs a retry.
+        if (!retry && first_upload == uploads.size()) backing.examined = epoch;
     }
 
     // One subresource region in copy units: rows of texels, or of 4x4 blocks for block-compressed formats.
@@ -3705,6 +3708,7 @@ private:
     bool tracked_cpu_map_ = false;
     CpuMapBuffer cpu_va_backing_;
     std::uint64_t image_address_ = 0;  // what a T# names the texture by
+    D3D12_GPU_VIRTUAL_ADDRESS placed_texture_va_ = 0;
     bool rgb96_ = false;
     VkImageAspectFlags aspects_ = 0;
     std::uint64_t buffer_va_ = 0;
@@ -4397,6 +4401,7 @@ public:
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
+        if (graphics_.mesh_compute_pipeline) vk.vkDestroyPipeline(dev, graphics_.mesh_compute_pipeline, nullptr);
         if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
         for (VkShaderModule module : modules_) vk.vkDestroyShaderModule(dev, module, nullptr);
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
@@ -4474,24 +4479,21 @@ public:
     // set from the list's state at each draw.
     // With `ms` (a pipeline state stream's MS subobject) it is an MS (+ PS) pipeline on VK_EXT_mesh_shader instead:
     // no VS, no vertex input or input assembly (the input layout, topology type and strip cut are ignored, as D3D12
-    // does for mesh PSOs), drawn by DispatchMesh. An AS (amplification shader) is refused: the game has none.
+    // does for mesh PSOs), drawn by DispatchMesh. An AS (amplification shader) is refused at PSO creation.
     HRESULT create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const D3D12_SHADER_BYTECODE* ms = nullptr,
                             const D3D12_SHADER_BYTECODE* as = nullptr) {
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         const bool mesh = ms && ms->pShaderBytecode && ms->BytecodeLength;
         if (as && as->pShaderBytecode && as->BytecodeLength) {
-            log_once("amplification shaders are not supported (the game has none); bytes", int(as->BytecodeLength));
+            log_once("amplification shaders are not supported; bytes", int(as->BytecodeLength));
             return E_NOTIMPL;
         }
         if (mesh && (desc.VS.BytecodeLength || desc.HS.BytecodeLength || desc.DS.BytecodeLength ||
                      desc.GS.BytecodeLength || desc.StreamOutput.NumEntries))
             return E_INVALIDARG;  // D3D12: a mesh PSO has no vertex, tessellation or geometry stage
         if (!mesh && (!desc.VS.pShaderBytecode || !desc.VS.BytecodeLength)) return E_INVALIDARG;
-        if (mesh && (!device_.info.mesh_shader || !vk.vkCmdDrawMeshTasksEXT)) {
-            log_once("mesh-shader PSOs need VK_EXT_mesh_shader, which the device has not enabled; stage", 1);
-            return E_NOTIMPL;
-        }
+        const bool native_mesh = device_.info.mesh_shader && vk.vkCmdDrawMeshTasksEXT;
         if (desc.NodeMask & ~1u) return E_INVALIDARG;
         if (static_cast<UINT>(desc.Flags) & ~kKnownPipelineStateFlags) return E_INVALIDARG;
         if (!device_.arena.mapped) {
@@ -4641,7 +4643,7 @@ public:
             });
             if (!stage.entry) {
                 std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s\n", stage.name, hash.c_str());
-                return E_INVALIDARG;
+                return stage.bit == VK_SHADER_STAGE_MESH_BIT_EXT && !native_mesh ? E_NOTIMPL : E_INVALIDARG;
             }
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
@@ -4652,10 +4654,16 @@ public:
                 uses_bindless = true;
                 register_literal_samplers(device_, *stage.entry);
             }
-            if (stage.bit == VK_SHADER_STAGE_MESH_BIT_EXT) {
+            if (stage.bit == VK_SHADER_STAGE_MESH_BIT_EXT && !stage.entry->has_mesh_compute()) {
+                if (!native_mesh) {
+                    log_once("the mesh shader needs VK_EXT_mesh_shader or a mesh-as-compute translation; stage", 1);
+                    return E_NOTIMPL;
+                }
                 // The SPIR-V's output arrays are sized from PSV0 (the index's max_vertices / max_primitives); Vulkan
                 // has no per-pipeline limit to set, so a mesh shader beyond the device's is refused here
-                // (docs/d3d12_vulkan.md, "Pipelines").
+                // (docs/d3d12_vulkan.md, "Pipelines"). A --mesh-compute entry is not checked here: its workgroup
+                // and output caps are the GLCompute module's, bounded by the device's compute limits at module
+                // creation, not by the mesh limits.
                 const VkPhysicalDeviceMeshShaderPropertiesEXT& limits = device_.mesh_limits();
                 const auto& n = stage.entry->local_size;
                 if (stage.entry->max_vertices > limits.maxMeshOutputVertices ||
@@ -4680,6 +4688,37 @@ public:
                 code_stage = &stage;
             }
         }
+        // --mesh-compute (docs/design.md, "Mesh shaders as compute"): an MS entry with a mesh_compute layout runs as
+        // a GLCompute pipeline plus a vertex pipeline whose vertex stage is the library's mesh_vs module (a side
+        // file or generated from the layout). The graphics pipeline takes the same stages as an ordinary one (VS +
+        // PS); the compute pipeline is built separately below and driven through the graphics pipeline's layout.
+        const bool mesh_compute = mesh && stages[0].entry && stages[0].entry->has_mesh_compute();
+        std::vector<std::uint32_t> mesh_vs_words;
+        VkShaderModule mesh_vs_module = VK_NULL_HANDLE;
+        const leonida::ShaderEntry* mesh_vs_entry = mesh_compute ? stages[0].entry : nullptr;
+        if (mesh_compute) {
+            const auto& layout = mesh_vs_entry->mesh_compute;
+            if (layout.push_constant_bytes != sizeof(leonida::MeshComputeUserData) ||
+                layout.address_dwords != std::array<std::uint32_t, 2>{36, 37} || layout.slot_bytes % 4)
+                return E_INVALIDARG;
+            if (device_.info.max_push_constants_size &&
+                device_.info.max_push_constants_size < layout.push_constant_bytes)
+                return E_NOTIMPL;
+            mesh_vs_words = library->mesh_vs_spirv(*mesh_vs_entry);
+            if (mesh_vs_words.empty()) {
+                std::fprintf(stderr, "[rt] d3d12: %s is a --mesh-compute entry but the vertex shader could not be built\n",
+                             mesh_vs_entry->name.c_str());
+                return E_INVALIDARG;
+            }
+            VkShaderModuleCreateInfo vs_module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            vs_module_info.codeSize = mesh_vs_words.size() * 4;
+            vs_module_info.pCode = mesh_vs_words.data();
+            if (vk.vkCreateShaderModule(dev, &vs_module_info, nullptr, &mesh_vs_module) != VK_SUCCESS) return E_FAIL;
+            modules_.push_back(mesh_vs_module);
+            // The vertex stage: the mesh_vs module, whose words come from the library, not from the bytecode. Its
+            // entry is the MS entry, so the recipe still names it for diagnostics.
+            stages[0].bit = VK_SHADER_STAGE_VERTEX_BIT;
+        }
         // --f16-interp-fallback (SHADER-378): align/synthesize VS decoded f16 halves for this (VS, PS) pair before
         // creating the shader modules so colliding PS and high-param producers link within MoltenVK's 30 locations.
         // stages[] is {vs, gs, ps} since geometry shaders joined graphics PSOs (#2109): the PS is stages[2], and with a
@@ -4687,12 +4726,14 @@ public:
         Stage& vs_stage = stages[0];
         Stage& gs_stage = stages[1];
         Stage& ps_stage = stages[2];
-        const bool link_halves = vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
+        const bool link_halves = !mesh_compute && vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
                                  !ps_stage.entry->f16_halves.empty();
-        const bool defer_modules = lazy_pso && !rect_list && !depth24_fragment && !link_halves;
+        const bool defer_modules = lazy_pso && !rect_list && !depth24_fragment && !link_halves && !mesh_compute;
         if (!defer_modules) {
             for (auto& stage : stages) {
                 if (!stage.entry) continue;
+                if (mesh_compute && stage.bit == VK_SHADER_STAGE_VERTEX_BIT) continue;  // the mesh_vs words are
+                                                                                      // already created from the library
                 const HRESULT hr = device_.graphics_source(*stage.entry, stage.cached, stage.words);
                 if (FAILED(hr)) return hr;
                 if (!supports_inner_coverage(stage.cached, stage.bit)) return E_NOTIMPL;
@@ -4726,6 +4767,17 @@ public:
         }
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
+            if (mesh_compute && stage.bit == VK_SHADER_STAGE_VERTEX_BIT) {
+                // The vertex stage of a --mesh-compute PSO is the library's mesh_vs module (built above), not the
+                // entry's own translation: the graphics_modules cache is keyed on the entry and would hand the
+                // compute pipeline the vertex shader, so this module is kept apart.
+                VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                info.stage = VK_SHADER_STAGE_VERTEX_BIT;
+                info.module = mesh_vs_module;
+                info.pName = "main";
+                stage_infos.push_back(info);
+                continue;
+            }
             bool patched_module = link_halves && !stage.words.empty();
             // After the f16 link above, which can also edit the pixel shader's words.
             if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -4843,14 +4895,16 @@ public:
                                     instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
             }
         }
-        for (const auto& e : stages[0].entry->input_signature) {
-            if (e.system_value) continue;
-            const bool fed = std::any_of(attributes.begin(), attributes.end(),
-                                         [&](const auto& a) { return a.location == e.register_index; });
-            if (!fed) {  // D3D12 rejects an input layout that leaves a shader input unfed
-                std::fprintf(stderr, "[rt] d3d12: the input layout does not feed %s%u (register %u)\n",
-                             e.semantic.c_str(), e.semantic_index, e.register_index);
-                return E_INVALIDARG;
+        if (!mesh) {
+            for (const auto& e : stages[0].entry->input_signature) {
+                if (e.system_value) continue;
+                const bool fed = std::any_of(attributes.begin(), attributes.end(),
+                                             [&](const auto& a) { return a.location == e.register_index; });
+                if (!fed) {  // D3D12 rejects an input layout that leaves a shader input unfed
+                    std::fprintf(stderr, "[rt] d3d12: the input layout does not feed %s%u (register %u)\n",
+                                 e.semantic.c_str(), e.semantic_index, e.register_index);
+                    return E_INVALIDARG;
+                }
             }
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -5064,7 +5118,10 @@ public:
         for (const Stage& stage : stages)
             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
                 graphics_.push_stages |= stage.bit;
-        const VkPushConstantRange push{graphics_.push_stages, 0, sizeof(leonida::ShaderUserData)};
+        if (mesh_compute) graphics_.push_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
+        const auto push_bytes = static_cast<std::uint32_t>(mesh_compute ? sizeof(leonida::MeshComputeUserData)
+                                                                       : sizeof(leonida::ShaderUserData));
+        const VkPushConstantRange push{graphics_.push_stages, 0, push_bytes};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push;
@@ -5080,6 +5137,37 @@ public:
         // Kept for variants: a draw that leaves a slot unbound needs this pipeline with that format undefined.
         graphics_.mesh = mesh;
         recipe_.mesh = mesh;
+        recipe_.mesh_compute = mesh_compute;
+        if (mesh_compute) {
+            // The GLCompute pipeline for this --mesh-compute entry: the same layout, the entry's own module (the
+            // translator's --mesh-compute output). It is destroyed with this PSO.
+            std::vector<std::uint32_t> compute_words = library->spirv(*mesh_vs_entry);
+            VkShaderModule compute_module = VK_NULL_HANDLE;
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            ci.codeSize = compute_words.size() * 4;
+            ci.pCode = compute_words.data();
+            if (compute_words.empty() ||
+                vk.vkCreateShaderModule(dev, &ci, nullptr, &compute_module) != VK_SUCCESS)
+                return E_FAIL;
+            modules_.push_back(compute_module);
+            VkPipelineShaderStageCreateInfo compute_stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            compute_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            compute_stage.module = compute_module;
+            compute_stage.pName = "main";
+            const leonida::SubgroupRequest compute_request =
+                leonida::decide_subgroup_size(*mesh_vs_entry, device_.info.subgroup);
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required{};
+            leonida::apply_subgroup_request(compute_request, compute_required, compute_stage);
+            VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pipeline_info.stage = compute_stage;
+            pipeline_info.layout = graphics_.layout;
+            if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr,
+                                           &graphics_.mesh_compute_pipeline) != VK_SUCCESS)
+                return E_FAIL;
+            graphics_.mesh_compute = true;
+            graphics_.mesh_compute_slot_bytes = mesh_vs_entry->mesh_compute.slot_bytes;
+            graphics_.mesh_compute_max_primitives = mesh_vs_entry->mesh_compute.max_primitives;
+        }
         recipe_.diag_vs = stages[0].entry ? stages[0].entry->name : "";
         recipe_.diag_ps = stages[2].entry ? stages[2].entry->name : "";
         recipe_.diag_topo_type = topology_type;
@@ -5227,6 +5315,8 @@ private:
     // What a graphics pipeline is made from, so variants can be built at draw time.
     struct Recipe {
         bool mesh = false;  // no vertex input or input assembly state, and no dynamic topology or strides
+        bool mesh_compute = false;  // the mesh pipeline draws the mesh_vs vertex shader of a --mesh-compute entry:
+                                    // its input assembly (not a mesh layout) gives the vkCmdDraw its topology
         std::string diag_vs;
         std::string diag_ps;
         std::uint32_t diag_topo_type = 0;
@@ -5348,8 +5438,8 @@ private:
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
         info.stageCount = std::uint32_t(r.stages.size());
         info.pStages = r.stages.data();
-        info.pVertexInputState = r.mesh ? nullptr : &vertex_input;  // ignored with a mesh stage; null for clarity
-        info.pInputAssemblyState = r.mesh ? nullptr : &r.assembly;
+        info.pVertexInputState = r.mesh && !r.mesh_compute ? nullptr : &vertex_input;
+        info.pInputAssemblyState = r.mesh && !r.mesh_compute ? nullptr : &r.assembly;
         info.pViewportState = &viewport;
         info.pRasterizationState = &raster;
         info.pMultisampleState = &multisample;
@@ -6421,9 +6511,10 @@ public:
             state_.get_host_pointer_properties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
                 get_device(info.device, "vkGetMemoryHostPointerPropertiesEXT"));
         // Depth <-> colour copies are staged through scratch buffers (vulkan_scratch.h), on every GPU.
-        state_.context->enable_copy_scratch(get_device, [this](const VkMemoryRequirements& requirements) {
-            return state_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        });
+        state_.context->enable_copy_scratch(get_device, [this, addressable = info.buffer_device_address](
+                                                           const VkMemoryRequirements& requirements) {
+            return state_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, addressable);
+        }, info.buffer_device_address);
         if (info.buffer_device_address && info.physical && info.get_instance_proc) {
             if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
                     info.get_instance_proc(info.instance, "vkGetPhysicalDeviceProperties"))) {
@@ -8586,8 +8677,8 @@ public:
         heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
         heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
         ID3D12Resource* texture = nullptr;
-        HRESULT hr = CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc,
-                                             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture));
+        HRESULT hr = create_committed(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                      0, nullptr, IID_PPV_ARGS(&texture), address);
         if (FAILED(hr)) return hr;
         for (UINT mip = 0; mip < mip_count && SUCCEEDED(hr); ++mip) {
             const auto& layout = footprints[mip];
@@ -8725,11 +8816,10 @@ public:
         const D3D12_RESOURCE_STATES initial = state_for_barrier_layout(layout);
         ID3D12Resource* texture = nullptr;
         const auto heap_flags = deferred ? D3D12_HEAP_FLAG_NONE : D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-        HRESULT hr = CreateCommittedResource(&heap, heap_flags, &desc, initial, nullptr,
-                                             IID_PPV_ARGS(&texture));
+        HRESULT hr = create_committed(&heap, heap_flags, &desc, initial, 0, nullptr, IID_PPV_ARGS(&texture), address);
         if (FAILED(hr) && initial != D3D12_RESOURCE_STATE_COMMON)
-            hr = CreateCommittedResource(&heap, heap_flags, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                         nullptr, IID_PPV_ARGS(&texture));
+            hr = create_committed(&heap, heap_flags, &desc, D3D12_RESOURCE_STATE_COMMON, 0, nullptr,
+                                  IID_PPV_ARGS(&texture), address);
         if (FAILED(hr)) return hr;
         if (deferred) {
             try {
@@ -8852,10 +8942,11 @@ public:
             const D3D12_HEAP_PROPERTIES fallback{D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_STATES initial = state_for_barrier_layout(layout);
             rt::d3d12_xs::g_slot133_diag.stage = "committed_tex";
-            HRESULT hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &pc_desc, initial, 0, nullptr, riid, out);
+            HRESULT hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &pc_desc, initial, 0, nullptr, riid, out,
+                                          address);
             if (FAILED(hr) && initial != D3D12_RESOURCE_STATE_COMMON)
                 hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &pc_desc, D3D12_RESOURCE_STATE_COMMON, 0, nullptr,
-                                      riid, out);
+                                      riid, out, address);
             return d3d12_trace::result(method, hr);
         }
         D3D12_HEAP_PROPERTIES heap{};
@@ -9428,7 +9519,7 @@ public:
             auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(data);
             *opts = {};
             // Tier 1 is mesh PSOs and DispatchMesh, on VK_EXT_mesh_shader. Amplification shaders are part of the tier
-            // but refused at PSO creation (the game has none); OPTIONS9's mesh statistics and full-range render
+            // but refused at PSO creation. OPTIONS9's mesh statistics and full-range render
             // target array index stay FALSE.
             opts->MeshShaderTier =
                 state_.info.mesh_shader ? D3D12_MESH_SHADER_TIER_1 : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
@@ -10226,7 +10317,8 @@ private:
     // runtime.
     HRESULT create_committed(const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS heap_flags,
                              const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES initial_state,
-                             UINT32 castable_count, const DXGI_FORMAT* castable, REFIID riid, void** out) {
+                             UINT32 castable_count, const DXGI_FORMAT* castable, REFIID riid, void** out,
+                             const void* placed_texture_address = nullptr) {
         if (out) *out = nullptr;
         if (!heap || !desc) return E_INVALIDARG;
         if (castable_count && castable && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -10273,7 +10365,10 @@ private:
                 std::vector<VkFormat> cast_formats;
                 hr = castable_view_formats(format, desc->Format, castable_count, castable, cast_formats);
                 if (SUCCEEDED(hr)) hr = resource->create_texture(format, cast_formats);
-                if (SUCCEEDED(hr)) resource->keep_castable_formats(castable_count, castable);
+                if (SUCCEEDED(hr)) {
+                    resource->keep_castable_formats(castable_count, castable);
+                    resource->set_placed_texture_address(placed_texture_address);
+                }
             }
         }
         if (FAILED(hr)) {
@@ -10638,6 +10733,10 @@ HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const
     auto* d = Device::from<Device>(real ? real : device);
     if (!d) return E_NOTIMPL;
     return d->create_at_host_address(address, desc, layout, riid, out);
+}
+
+void set_placed_texture_address(IUnknown* resource, const void* address) {
+    if (auto* r = Resource::from<Resource>(resource)) r->set_placed_texture_address(address);
 }
 
 bool device_supports_ray_tracing(ID3D12Device* device) {
@@ -11253,8 +11352,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     enable_as.accelerationStructure = VK_TRUE;
 
-    // Only meshShader: the game has no amplification (task) shaders, and multiview and shading-rate mesh features
-    // are not used.
+    // The runtime only implements meshShader. It does not enable taskShader, multiview or shading-rate mesh features.
     VkPhysicalDeviceMeshShaderFeaturesEXT enable_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     enable_mesh.meshShader = VK_TRUE;
 

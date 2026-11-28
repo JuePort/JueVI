@@ -4584,6 +4584,47 @@ class Gen:
             return v
         return self.lds_access(addr, byte_off, f)
 
+    def lds_append_consume(self, op, a, mods):
+        if "gds" in mods or len(a) != 1 or a[0]["k"] != "vgpr" or a[0].get("n", 1) != 1:
+            raise Unsupported(op + " operands or GDS")
+        offset = self.mod_int(mods, "offset", 0)
+        if not 0 <= offset <= 0xFFFF:
+            raise Unsupported(op + " offset")
+
+        # The first active lane changes the counter once and broadcasts the old value to the wave.
+        lo, hi = self.wave_mask({"k": "special", "t": "exec"})
+        count_lo, count_hi, count, any_active, has_low, first_lo, first_hi, high_lane, first, elected = (
+            self.tmp() for _ in range(10)
+        )
+        self.emit(f"{count_lo} = OpBitCount %uint {lo}")
+        self.emit(f"{count_hi} = OpBitCount %uint {hi}")
+        self.emit(f"{count} = OpIAdd %uint {count_lo} {count_hi}")
+        self.emit(f"{any_active} = OpINotEqual %bool {count} {self.cu(0)}")
+        self.emit(f"{has_low} = OpINotEqual %bool {lo} {self.cu(0)}")
+        self.emit(f"{first_lo} = OpExtInst %uint %glsl FindILsb {lo}")
+        self.emit(f"{first_hi} = OpExtInst %uint %glsl FindILsb {hi}")
+        self.emit(f"{high_lane} = OpIAdd %uint {first_hi} {self.cu(32)}")
+        lane = self.tmp()
+        self.emit(f"{lane} = OpSelect %uint {has_low} {first_lo} {high_lane}")
+        self.emit(f"{first} = OpSelect %uint {any_active} {lane} {self.cu(0)}")
+        self.emit(f"{elected} = OpIEqual %bool {self.wave_lane()} {first}")
+        do = self.tmp()
+        self.emit(f"{do} = OpLogicalAnd %bool {elected} {any_active}")
+        begin = self.current_label_placeholder()
+        atomic, merge = self.tmp() + "_atomic", self.tmp() + "_merge"
+        self.emit(f"OpSelectionMerge {merge} None")
+        self.emit(f"OpBranchConditional {do} {atomic} {merge}")
+        self.emit(f"{atomic} = OpLabel")
+        opcode = "OpAtomicIAdd" if op == "ds_append" else "OpAtomicISub"
+        prior = self.lds_atomic(self.cu(0), offset, f"{opcode} %uint {{p}} {self.cu(2)} {self.cu(0)} {count}")
+        done = self.current_label_placeholder()
+        self.emit(f"OpBranch {merge}")
+        self.emit(f"{merge} = OpLabel")
+        old, result = self.tmp(), self.tmp()
+        self.emit(f"{old} = OpPhi %uint {prior} {done} {self.cu(0)} {begin}")
+        self.g_shuffle(result, old, first)
+        self.dst(a[0], result)
+
     def lds_op(self, op, a, mods):
         """LDS (GFX10 DS encoding). Addresses are bytes. offset:N is bytes; read2/write2 offset0/offset1 count
         data-size units (x64 for st64). Writes and atomics run only in active lanes; results land in VGPRs through
@@ -4591,6 +4632,8 @@ class Gen:
         if self.stage not in ("cs", "ms"):
             raise Unsupported(op + " outside compute")
         self.uses_lds = True
+        if op in ("ds_append", "ds_consume"):
+            return self.lds_append_consume(op, a, mods)
         rtn = "_rtn_" in op
         name = op if op == "ds_wrxchg_rtn_b32" else op.replace("_rtn_", "_")
         act = self.active_b()
@@ -6761,20 +6804,11 @@ class Gen:
                 raise Unsupported("gs sendmsg " + t)
             return
         if op == "s_sendmsg" and a and "MSG_GS_ALLOC_REQ" in a[0].get("t", "") and self.stage == "ms":
-            # SHADER-766: only invocation 0 stores the workgroup counts to avoid SharedMemoryDataRace-RaceOnStore.
-            # The counts are uniform (from SGPR m0), and all invocations synchronize at the post-alloc barrier.
+            # The allocating wave can exclude invocation 0. An atomic store lets any wave publish the counts
+            # without racing other invocations that reach the same instruction.
             m = self.tmp()
             self.emit(f"{m} = OpLoad %uint %m0")
-            li = self.local_index()
-            is_lead = self.tmp()
-            self.emit(f"{is_lead} = OpIEqual %bool {li} {self.cu(0)}")
-            do_lbl, end_lbl = self.tmp() + "_alloc_do", self.tmp() + "_alloc_end"
-            self.emit(f"OpSelectionMerge {end_lbl} None")
-            self.emit(f"OpBranchConditional {is_lead} {do_lbl} {end_lbl}")
-            self.emit(f"{do_lbl} = OpLabel")
-            self.emit(f"OpStore %ms_counts {m}")
-            self.emit(f"OpBranch {end_lbl}")
-            self.emit(f"{end_lbl} = OpLabel")
+            self.emit(f"OpAtomicStore %ms_counts {self.cu(2)} {self.cu(0)} {m}")
             self.ms_alloc = True
             return
         if op == "s_sendmsg" and a and "MSG_ORDERED_PS_DONE" in a[0].get("t", ""):
@@ -6853,19 +6887,37 @@ class Gen:
             self.emit(f"{r} = OpBitReverse %uint {x}")
             self.dst(a[0], r)
         elif op in ("s_quadmask_b32", "s_quadmask_b64", "s_bitreplicate_b64_b32"):
-            # RDNA2 ISA SOP1, on scalar data (a lane-mask operand stays Unsupported: each invocation holds only its
-            # own lane's bit, and these ops read the other lanes of its quad or move bits between lanes):
+            # RDNA2 ISA SOP1:
             #   s_quadmask_b32: D[i] = OR of S0[4i+3:4i], i in 0..7, D[31:8] = 0; SCC = D != 0.
             #   s_quadmask_b64: the same for 16 quads of the 64-bit S0, D[63:16] = 0; SCC = D != 0.
             #   s_bitreplicate_b64_b32: D[2i+1] = D[2i] = S0[i], i in 0..31; SCC is not written.
             d, x = a[0], a[1]
             wide_src = op == "s_quadmask_b64"
             wide_dst = op != "s_quadmask_b32"
-            if self.is_mask_op(x) or (d["k"] == "special" and d.get("t", "").startswith(("exec", "vcc"))):
+            source_mask = self.is_mask_op(x)
+            dest = d.get("t", "") if d["k"] == "special" else ""
+            if dest.startswith(("exec", "vcc")):
+                mask_dest = dest == "exec" or (dest == "vcc" and self.wave64)
+                if op != "s_bitreplicate_b64_b32" or source_mask or not mask_dest:
+                    raise Unsupported(op + " on a lane mask")
+                # Each pair of destination lanes shares one source bit.
+                lane = self.wave_lane()
+                word = self.src_u(x)
+                index, shifted, bit, mask = (self.tmp() for _ in range(4))
+                self.emit(f"{index} = OpShiftRightLogical %uint {lane} {self.cu(1)}")
+                self.emit(f"{shifted} = OpShiftRightLogical %uint {word} {index}")
+                self.emit(f"{bit} = OpBitwiseAnd %uint {shifted} {self.cu(1)}")
+                self.emit(f"{mask} = OpISub %uint {self.cu(0)} {bit}")
+                self.mask_dst(d, mask)
+                return
+            if source_mask and (op != "s_bitreplicate_b64_b32" or not self.holds_lane_mask(x)):
                 raise Unsupported(op + " on a lane mask")
             if wide_src:
                 lo, hi = self.src64_data(x, op)
                 words = [lo, hi]
+            elif source_mask:
+                # EXEC's high word is zero in wave32. Other mask halves use all lanes in that half.
+                words = [self.cu(0) if not self.wave64 and x.get("t") == "exec_hi" else self.lane_mask_word(x)]
             else:
                 words = [self.src_u(x)]
             if op == "s_bitreplicate_b64_b32":
@@ -7614,11 +7666,13 @@ class Gen:
             # Leading-bit count of a 64-bit value, from bit 63 down: b64 counts the zeros before the first 1; i64
             # counts the bits before the first one that differs from the sign bit (b64 of ~S0 when S0 < 0). -1 when
             # there is none (0, and for i64 also -1). SCC is not written. The pair is 64-bit data (as for
-            # s_lshl_b64); a lane-mask source stays Unsupported (#210).
+            # s_lshl_b64); the unsigned form can also count the zeros above the highest set lane.
             x = a[1]
             if self.holds_lane_mask(x):
-                raise Unsupported(op + " of a lane mask")
-            if x["k"] == "sgpr" and x.get("n") == 2:
+                if op == "s_flbit_i32_i64":
+                    raise Unsupported(op + " of a lane mask")
+                lo, hi = self.wave_mask(x)
+            elif x["k"] == "sgpr" and x.get("n") == 2:
                 lo, hi = self.load_reg("sgpr", x["r"]), self.load_reg("sgpr", x["r"] + 1)
             elif x["k"] == "imm":
                 v = x["v"] & 0xFFFFFFFFFFFFFFFF
@@ -11665,6 +11719,10 @@ class Gen:
         slist_dst = d["k"] == "slist" and len(d["r"]) == n
         base_slots = (list(range(base["r"], base["r"] + base.get("n", 1))) if base["k"] == "sgpr"
                       else list(base["r"]) if base["k"] == "slist" else None)
+        # A 64-bit address held in the vcc pair as data (`s_mov_b64 vcc, s[..]` then `s_load_dwordx4 s[..], vcc, ..`:
+        # 79 of the title's captured compute programs and 8 console stages were refused on it).
+        if base["k"] == "special" and base.get("t") == "vcc":
+            base_slots = ["vcc_lo", "vcc_hi"]
         if (d["k"] != "sgpr" and not single_special and not slist_dst) or base_slots is None:
             raise Unsupported(f"{op} operands {d.get('t', d['k'])} {base.get('t', base['k'])}")
 
@@ -15279,6 +15337,23 @@ def assemble(gen):
         for c in range(gen.cs["tid"] + 1):
             fn += [f"%li{c} = OpCompositeExtract %uint %lci {c}",
                    f"%lip{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(c)}", f"OpStore %lip{c} %li{c}"]
+        if gen.cs["tg_size"]:
+            # TG_SIZE_EN (RSRC2 bit 10): the SGPR after the workgroup ids holds the number of waves in the group in
+            # [5:0] and this wave's index in it in [11:6] (Mesa ac_nir_lower_intrinsics_to_args.c, GFX6-10:
+            # load_num_subgroups is tg_size[5:0], load_subgroup_id tg_size[11:6], and a wave64 compute shader's
+            # local invocation index is mbcnt(~0, tg_size & 0xfc0)). Thread i is in wave i / W, as for
+            # s_get_waveid_in_workgroup. The other bits are 0 here. Not measured on hardware.
+            sx, sy, sz = gen.cs["size"]
+            w = 64 if gen.wave64 else 32
+            r = gen.cs["user"] + len(gen.cs["tgid"])
+            fn += ["%tgx = OpCompositeExtract %uint %lci 0", "%tgy = OpCompositeExtract %uint %lci 1",
+                   "%tgz = OpCompositeExtract %uint %lci 2",
+                   f"%tgyx = OpIMul %uint %tgy {gen.cu(sx)}", f"%tgzx = OpIMul %uint %tgz {gen.cu(sx * sy)}",
+                   "%tgi0 = OpIAdd %uint %tgx %tgyx", "%tgi = OpIAdd %uint %tgi0 %tgzx",
+                   f"%tgw = OpShiftRightLogical %uint %tgi {gen.cu(w.bit_length() - 1)}",
+                   f"%tgws = OpShiftLeftLogical %uint %tgw {gen.cu(6)}",
+                   f"%tgv = OpBitwiseOr %uint %tgws {gen.cu(-(-(sx * sy * sz) // w))}",
+                   f"%tgp = OpAccessChain %_ptr_Function_uint %sgpr {gen.cu(r)}", "OpStore %tgp %tgv"]
     if gen.frag_inputs:
         fn += ["%fc = OpLoad %v4float %frag_coord"]
         if bary:
@@ -16606,17 +16681,16 @@ def translate(path):
         # the SGPRs all 2,689 CS read before writing: 2,540 stay inside it, the other 149 overshoot only through
         # loop-carried registers of the straight-line check; docs/design.md): USER_SGPR [5:1], TGID_X/Y/Z_EN [9:7],
         # TG_SIZE_EN [10], TIDIG_COMP_CNT [12:11]. Words 0x13C/0x140/0x144 are the thread-group size. Layout (Mesa
-        # radv_shader_args.c): s0..user-1 = user data, then the enabled workgroup ids; v0, v1, v2 = thread id x, y, z
-        # (separate VGPRs on GFX10). An FSPX program (the FidelityFX DLL's shaders) carries the same two fields in its
+        # radv_shader_args.c): s0..user-1 = user data, then the enabled workgroup ids, then with TG_SIZE_EN the
+        # thread-group SGPR; v0, v1, v2 = thread id x, y, z (separate VGPRs on GFX10). An FSPX program (the FidelityFX
+        # DLL's shaders) and a pipeline-library program (docs/shader_library.md) carry the same two fields in their
         # kind-0 entry (docs/fspx.md).
         rsrc2, lx, ly, lz = cs_dispatch_state(path, info["name"])
-        if (rsrc2 >> 10) & 1:
-            raise Unsupported("CS thread-group-size SGPR")
         if not (1 <= lx * ly * lz <= 1024):
             raise Unsupported("CS group size")
         user = (rsrc2 >> 1) & 31
         g.cs = {"user": user, "tgid": [c for c in range(3) if (rsrc2 >> (7 + c)) & 1],
-                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz)}
+                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz), "tg_size": bool((rsrc2 >> 10) & 1)}
         # LDS_SIZE [23:15] in 512-byte units. All 485 LDS-using corpus CS stay inside it; a constant offset past it,
         # which RDNA2 treats as out of range, is bounds-checked below (SHADER-309).
         need = ((rsrc2 >> 15) & 0x1FF) * 128

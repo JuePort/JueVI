@@ -231,6 +231,7 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 // what the GPU reads. For a shader-readable linear 2D texture, the image holds a copy of the initial texels.
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
                                       std::uint32_t layout, REFIID riid, void** out);
+void set_placed_texture_address(IUnknown* resource, const void* address);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.
 VkAccelerationStructureKHR vulkan_acceleration_structure(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS va);
 
@@ -425,6 +426,7 @@ inline constexpr UINT descriptor_slot_size(D3D12_DESCRIPTOR_HEAP_TYPE type) {
 
 // ExecuteCommandLists returns void; this is what the last call on the queue did.
 leonida::ReplayResult last_execute_result(ID3D12CommandQueue* queue);
+HRESULT ordered_host_operation(ID3D12CommandQueue* queue, std::function<std::int32_t()> action);
 
 // True when the current thread or process token has SeIncreaseBasePriorityPrivilege enabled (or the test override
 // forces it), which D3D12 requires for D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME.

@@ -7,6 +7,7 @@
 //   3. Concurrent present() + VulkanQueue::execute() + add_resource()/remove_resource() follows VulkanContext's
 //      resource_mutex_ -> tracker_mutex_ -> submit_mutex_ lock hierarchy without data races or deadlocks.
 //   4. A swapchain-destroy WSI layer which calls vkDeviceWaitIdle cannot overlap vkQueueSubmit on another thread.
+//   5. A lost surface discovered during swapchain recreation is replaced before presentation resumes.
 // Skips with exit code 77 when no Vulkan 1.3 device with Win32 presentation is available. No game data.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #define EXPECT(condition) do { \
@@ -62,9 +64,11 @@ PFN_vkCmdPipelineBarrier real_barrier = nullptr;
 PFN_vkCmdCopyImageToBuffer real_copy_i2b = nullptr;
 PFN_vkDestroySwapchainKHR real_destroy_swapchain = nullptr;
 PFN_vkDeviceWaitIdle real_device_wait_idle = nullptr;
+PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR real_surface_caps = nullptr;
 
 std::atomic<VkResult> fail_next_submit{VK_SUCCESS};
 std::atomic<VkResult> fail_next_wait{VK_SUCCESS};
+VkResult fail_next_surface_caps = VK_SUCCESS;
 std::function<void()> on_next_present;
 std::atomic<bool> observe_capture{false};
 std::atomic<bool> saw_capture_waw{false};
@@ -164,13 +168,23 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device(VkDevice device, const char*
     return real_get_device(device, name);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL surface_caps(VkPhysicalDevice device, VkSurfaceKHR surface,
+                                            VkSurfaceCapabilitiesKHR* caps) {
+    const VkResult failure = std::exchange(fail_next_surface_caps, VK_SUCCESS);
+    return failure == VK_SUCCESS ? real_surface_caps(device, surface, caps) : failure;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_instance(VkInstance instance, const char* name) {
     if (std::string_view(name) == "vkGetDeviceProcAddr") return reinterpret_cast<PFN_vkVoidFunction>(get_device);
+    if (std::string_view(name) == "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+        return reinterpret_cast<PFN_vkVoidFunction>(surface_caps);
     return real_get_instance(instance, name);
 }
 
 void install(PFN_vkGetInstanceProcAddr instance_proc, VkInstance instance, VkDevice device) {
     real_get_instance = instance_proc;
+    real_surface_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     real_get_device = reinterpret_cast<PFN_vkGetDeviceProcAddr>(instance_proc(instance, "vkGetDeviceProcAddr"));
     real_destroy_swapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(real_get_device(device, "vkDestroySwapchainKHR"));
     real_device_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(real_get_device(device, "vkDeviceWaitIdle"));
@@ -252,7 +266,14 @@ int main() {
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         EXPECT(create_surface(d.instance, &surface_info, nullptr, &surface) == VK_SUCCESS);
 
-        VulkanPresenter presenter(context, driver::get_instance, d.instance, d.physical, d.queue, d.family, surface);
+        unsigned replaced_surfaces = 0;
+        VulkanPresenter presenter(context, driver::get_instance, d.instance, d.physical, d.queue, d.family, surface,
+                                  false, nullptr, [&] {
+            ++replaced_surfaces;
+            VkSurfaceKHR replacement = VK_NULL_HANDLE;
+            if (create_surface(d.instance, &surface_info, nullptr, &replacement) != VK_SUCCESS) return VkSurfaceKHR{};
+            return replacement;
+        });
         EXPECT(presenter.ok());
         EXPECT(presenter.enable_capture());
 
@@ -521,6 +542,16 @@ int main() {
         EXPECT(!driver::unexpected_submit_error.load());
         EXPECT(queue.idle() && worker_queue.idle());
         std::printf("presenter sync: synthetic WSI device-idle during swapchain destruction serialized ok\n");
+
+        const auto before_loss = presenter.presented();
+        driver::fail_next_surface_caps = VK_ERROR_OUT_OF_HOST_MEMORY;
+        EXPECT(presenter.present(1, false) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        driver::fail_next_surface_caps = VK_ERROR_SURFACE_LOST_KHR;
+        EXPECT(presenter.present(1, false) == VK_SUCCESS);
+        EXPECT(presenter.presented() == before_loss && !presenter.read_back(pixels, &ext, &fmt));
+        EXPECT(presenter.present(1, false) == VK_SUCCESS);
+        EXPECT(replaced_surfaces == 1 && presenter.presented() == before_loss + 1);
+        std::printf("presenter sync: presentation resumed after losing the surface during swapchain rebuild\n");
     }
 
     DestroyWindow(window);

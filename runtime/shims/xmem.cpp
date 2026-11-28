@@ -170,38 +170,44 @@ BOOL WINAPI XMemIsToolsMemAvailable() {
     return FALSE;
 }
 
-// Measured call sites pass a zeroed 64-byte structure. Only the MEMORY_BASIC_INFORMATION-compatible prefix is
-// known: callers read at least the base and size fields. Fill that prefix from VirtualQueryEx and zero the rest.
-constexpr size_t kVirtualQueryOutSize = 64;
-static_assert(sizeof(MEMORY_BASIC_INFORMATION) <= kVirtualQueryOutSize,
-              "the 64-byte XMemVirtualQuery output must hold MEMORY_BASIC_INFORMATION");
+// Scarlett XMEM_BASIC_INFORMATION (GDKX 261000 xmem.h). Windows' PartitionId is not part of this ABI.
+struct XMemBasicInformation {
+    void* base;
+    void* allocation_base;
+    DWORD allocation_protect;
+    SIZE_T region_size;
+    DWORD state;
+    DWORD protect;
+    DWORD type;
+    uint64_t flags;
+    DWORD tag_code;
+    char tag_fourcc[4];
+};
+static_assert(sizeof(XMemBasicInformation) == 64 && offsetof(XMemBasicInformation, region_size) == 0x18 &&
+              offsetof(XMemBasicInformation, flags) == 0x30 && offsetof(XMemBasicInformation, tag_code) == 0x38);
 
-// Returns the number of bytes written (the VirtualQuery convention) or 0 on failure. The exact return type and the
-// meaning of every output field are not fully known; callers in the package only test for success.
-SIZE_T __stdcall XMemVirtualQuery(HANDLE process, const void* address, void* out) {
-    if (!out) return 0;
-    std::memset(out, 0, kVirtualQueryOutSize);
-    if (!address) return 0;
-
-    static std::atomic<bool> warned{false};
-    if (!warned.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "[rt] xmem: XMemVirtualQuery: fields after MEMORY_BASIC_INFORMATION are unknown; "
-                     "the 64-byte output is zero-filled there\n");
-    }
+BOOL WINAPI XMemVirtualQuery(HANDLE process, const void* address, XMemBasicInformation* out) {
+    if (!out) return FALSE;
+    std::memset(out, 0, sizeof(*out));
 
     // A null handle means the current process; GetCurrentProcess() is the (HANDLE)-1 pseudo handle.
     HANDLE target = process ? process : GetCurrentProcess();
     MEMORY_BASIC_INFORMATION info{};
-    SIZE_T written = VirtualQueryEx(target, address, &info, sizeof(info));
-    if (!written) return 0;
+    if (!VirtualQueryEx(target, address, &info, sizeof(info))) return FALSE;
 
-    std::memcpy(out, &info, written < kVirtualQueryOutSize ? written : kVirtualQueryOutSize);
-    if (info.State == MEM_COMMIT) {
-        const uint64_t xmem_flags = 3;  // bits 0-1: CPU/GPU readable (required by XboxBvhBuilder.dll)
-        std::memcpy(static_cast<uint8_t*>(out) + 0x30, &xmem_flags, sizeof(xmem_flags));
+    out->base = info.BaseAddress;
+    out->allocation_base = info.AllocationBase;
+    out->allocation_protect = info.State == MEM_FREE ? 0 : info.AllocationProtect;
+    out->region_size = info.RegionSize;
+    out->state = info.State;
+    if (info.State != MEM_FREE) {
+        out->protect = info.Protect;
+        out->type = info.Type;
     }
-    return written;
+    if (info.State == MEM_COMMIT) {
+        out->flags = 3;  // XMEM_GRAPHICS, the fallback expected by XboxBvhBuilder.dll for host allocations.
+    }
+    return TRUE;
 }
 
 // BOOL XMemGetWorkingSetStatistics(UINT32 kind, XMEM_WORKING_SET_STATISTICS* stats). Measured at all seven call sites
@@ -341,6 +347,7 @@ struct View {
     std::shared_ptr<Section> section;  // kept for remapping part of the run after its pages are freed
     uint64_t offset;                   // section offset of the first page
     DWORD protect;
+    bool mirrored = false;            // a queue remap populated the paired CPU view
 };
 std::map<uintptr_t, View> g_views;  // view base -> view
 
@@ -577,7 +584,7 @@ bool map_view(uintptr_t address, const View& view) {
                                          MEM_REPLACE_PLACEHOLDER, view.protect, nullptr, 0)) {
             return false;
         }
-        g_views.emplace(base, View{count, view.section, offset, view.protect});
+        g_views.emplace(base, View{count, view.section, offset, view.protect, view.mirrored});
         using namespace leonida::physical_texture_pages;
         changed(base, base + size, Change::map);
         mapped += count;
@@ -802,12 +809,12 @@ void* WINAPI XMemMapPhysicalPages(void* address, uint64_t page_count, const uint
     return address;
 }
 
-// BOOL XMemMapPhysicalPagesScatter(PVOID* addresses, UINT32 pageCount, UINT64* pageArray). Measured at two call sites:
-// RCX is an array of addresses, EDX a 32-bit count, R8 the page for each address (an entry of 0, or a null array,
+// BOOL XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR pageCount, ULONG_PTR* pageArray). At two call sites:
+// RCX is an array of addresses, RDX the count, R8 the page for each address (an entry of 0, or a null array,
 // unmaps). The result is tested as a 32-bit BOOL. Like MapUserPhysicalPagesScatter: entry i maps pageArray[i] at
 // addresses[i].
-BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* addresses, uint32_t page_count, const uint64_t* page_array) {
-    if (page_count && !addresses) {
+BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* addresses, uint64_t page_count, const uint64_t* page_array) {
+    if ((page_count && !addresses) || page_count > SIZE_MAX / sizeof(*addresses)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -816,7 +823,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* addresses, uint32_t page_co
         return FALSE;
     }
     const std::lock_guard lock(g_phys_mutex);
-    for (uint32_t i = 0; i < page_count; ++i) {
+    for (uint64_t i = 0; i < page_count; ++i) {
         const uintptr_t address = reinterpret_cast<uintptr_t>(addresses[i]);
         if (!aligned_page_address(address)) {
             SetLastError(ERROR_INVALID_PARAMETER);
@@ -929,6 +936,145 @@ BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
 }  // namespace
 
 namespace rt::xmem {
+
+HRESULT copy_page_mappings(uint32_t count, const PageBatch* batches, uintptr_t pool, uint32_t pool_pages,
+                           uint32_t flags) try {
+    if (flags || !aligned_page_address(pool) || pool_pages > (UINTPTR_MAX - pool) / kPhysicalPageSize)
+        return E_INVALIDARG;
+    if (!count) return S_OK;
+    if (!batches || !placeholder_api().available()) return batches ? E_NOTIMPL : E_INVALIDARG;
+
+    struct Mapping {
+        uintptr_t address;
+        View view;
+    };
+    std::vector<Mapping> pending;
+    const std::lock_guard lock(g_phys_mutex);
+    const auto process = GetCurrentProcess();
+    const auto read = [process](uintptr_t base, uint32_t index, auto& out) {
+        const uint64_t offset = uint64_t{index} * sizeof(out);
+        return base && offset <= UINTPTR_MAX - base &&
+               ReadProcessMemory(process, reinterpret_cast<const void*>(base + offset), &out, sizeof(out), nullptr);
+    };
+    const auto source_page = [](uintptr_t address, DWORD protect) -> View {
+        auto it = g_views.upper_bound(address);
+        if (it != g_views.begin()) {
+            --it;
+            const auto relative = address - it->first;
+            if (relative < it->second.count * kPhysicalPageSize)
+                return {1, it->second.section, it->second.offset + relative, protect};
+        }
+        return {1, {}, 0, protect};
+    };
+
+    uint64_t missing_source = 0;
+    // Snapshot every source before editing any destination, including overlapping copies.
+    for (uint32_t i = 0; i < count; ++i) {
+        PageBatch batch{};
+        if (!read(reinterpret_cast<uintptr_t>(batches), i, batch) || !aligned_page_address(batch.destination))
+            return E_INVALIDARG;
+        auto destination = batch.destination;
+        for (uint32_t j = 0; j < batch.count; ++j) {
+            PageRange range{};
+            if (!read(reinterpret_cast<uintptr_t>(batch.ranges), j, range) || range.kind > 3 ||
+                range.count > (UINTPTR_MAX - destination) / kPhysicalPageSize)
+                return E_INVALIDARG;
+            if (!range.count) continue;
+            const uint64_t bytes = uint64_t{range.count} * kPhysicalPageSize;
+            if (range.kind != 3) {
+                const auto* window = find_window(destination, bytes);
+                if (!window || (range.kind < 2 && !pool) ||
+                    (range.kind == 0 && uint64_t{range.start} + range.count > pool_pages) ||
+                    (range.kind == 1 && range.start >= pool_pages))
+                    return E_INVALIDARG;
+                const DWORD protect = view_protect(*window);
+                for (uint32_t p = 0; p < range.count; ++p) {
+                    const auto address = destination + uint64_t{p} * kPhysicalPageSize;
+                    View view{1, {}, 0, protect};
+                    if (range.kind < 2) {
+                        const auto source = pool + (uint64_t{range.start} + (range.kind == 0 ? p : 0)) * kPhysicalPageSize;
+                        view = source_page(source, protect);
+                        if (!view.section) {
+                            if (const auto cpu = leonida::title_texture_views::cpu_address(source, kPhysicalPageSize))
+                                view = source_page(cpu, protect);
+                        }
+                        if (!view.section) ++missing_source;
+                    }
+                    if (!pending.empty()) {
+                        auto& last = pending.back();
+                        const auto span = last.view.count * kPhysicalPageSize;
+                        if (last.address + span == address && last.view.section == view.section &&
+                            last.view.protect == view.protect && (!view.section || last.view.offset + span == view.offset)) {
+                            ++last.view.count;
+                            continue;
+                        }
+                    }
+                    pending.push_back({address, std::move(view)});
+                }
+            }
+            destination += bytes;
+        }
+    }
+    uint64_t mapped = 0, unmapped = 0, paired = 0, mirrored = 0, kept = 0;
+    const auto remap = [](uintptr_t address, const View& view) {
+        return unmap_range(address, address + view.count * kPhysicalPageSize) &&
+               (!view.section || map_view(address, view));
+    };
+    const auto remap_error = [] {
+        const DWORD error = GetLastError();
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    };
+    for (const auto& op : pending) {
+        if (!remap(op.address, op.view)) return remap_error();
+        (op.view.section ? mapped : unmapped) += op.view.count;
+    }
+    for (const auto& op : pending) {
+        const auto bytes = op.view.count * kPhysicalPageSize;
+        const auto cpu = leonida::title_texture_views::cpu_address(op.address, bytes);
+        const auto* window = cpu ? find_window(cpu, bytes) : nullptr;
+        if (!window) continue;
+        paired += op.view.count;
+        const auto end = cpu + bytes;
+        for (auto address = cpu; address < end;) {
+            auto next = g_views.upper_bound(address);
+            if (next != g_views.begin()) {
+                const auto prev = std::prev(next);
+                const auto view_end = prev->first + prev->second.count * kPhysicalPageSize;
+                if (address < view_end && !prev->second.mirrored) {
+                    kept += ((std::min)(end, view_end) - address) / kPhysicalPageSize;
+                    address = view_end;  // The title owns this CPU mapping.
+                    continue;
+                }
+            }
+            const auto stop = next != g_views.end() ? (std::min)(end, next->first) : end;
+            View mirror{(stop - address) / kPhysicalPageSize, op.view.section,
+                        op.view.offset + (address - cpu), view_protect(*window), true};
+            if (!remap(address, mirror)) return remap_error();
+            if (mirror.section) mirrored += mirror.count;
+            address = stop;
+        }
+    }
+    static std::atomic<uint64_t> mappings{0}, holes{0}, missing{0}, cpu_pairs{0}, cpu_mappings{0}, cpu_kept{0}, calls{0};
+    const auto m = mappings.fetch_add(mapped, std::memory_order_relaxed) + mapped;
+    const auto h = holes.fetch_add(unmapped, std::memory_order_relaxed) + unmapped;
+    const auto lost = missing.fetch_add(missing_source, std::memory_order_relaxed) + missing_source;
+    const auto p = cpu_pairs.fetch_add(paired, std::memory_order_relaxed) + paired;
+    const auto c = cpu_mappings.fetch_add(mirrored, std::memory_order_relaxed) + mirrored;
+    const auto k = cpu_kept.fetch_add(kept, std::memory_order_relaxed) + kept;
+    const auto n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0)
+        std::fprintf(stderr, "[rt] xmem: queue page mappings #%llu mapped=%llu unmapped=%llu "
+                             "cpu_paired=%llu cpu_mirrors=%llu cpu_kept=%llu missing_source=%llu\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(m),
+                     static_cast<unsigned long long>(h), static_cast<unsigned long long>(p),
+                     static_cast<unsigned long long>(c), static_cast<unsigned long long>(k),
+                     static_cast<unsigned long long>(lost));
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+
+[[maybe_unused]] const bool registered_queue_page_mappings = (queue_page_mappings = &copy_page_mappings, true);
 
 HRESULT access_physical_pages(const uint64_t* page_ids, size_t page_count, uint16_t page_offset, size_t size,
                               PhysicalChunkFn fn, void* ctx) {
