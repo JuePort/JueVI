@@ -279,6 +279,27 @@ pull requests.
 
 ## Credits
 
+Thanks to the original Leonida contributors and to the developers whose work helped JueVI reach the loading
+screen and informed the work on world entry.
+
+- **VIctory** by Marvisak provided the basis for the Xbox shims and the reference for refreshing textures before
+  drawing. [VIctory](https://github.com/Marvisak/VIctory)
+- **VIctory-Belobug-AMD** provided the BCPack decoder used in early DirectStorage tests. Its handling of copy order,
+  texture synchronization and GPU-written constants also informed the Vulkan work. [Development notes](ESTADO.md)
+- **VIctory-7900XTX** provided a reference for copy ordering, texture synchronization and reducing waits when
+  reading GPU-written constants. [VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)
+- **VIctory MegaFork NVIDIA** supplied the optional BCPack decoder used in later tests and a reference for
+  DirectStorage read-ahead and submission ordering. **VIctory MegaFork AMD** provided an additional reference for
+  comparing the AMD path. [MegaFork NVIDIA](https://github.com/rorodev6/victory-nvidia-megafork) ·
+  [MegaFork AMD](https://github.com/rorodev6/victory-megafork-amd)
+- **VItoriaBr** provided references for indirect-buffer barriers and LDS and wave32 edge cases in the shader
+  translator. [VItoriaBr](https://github.com/uiliannn/VItoriaBr)
+- **xcl**, especially its `amd-dev` branch, informed how JueVI pairs CPU and GPU texture reservations. Its queue
+  tracing, staging-buffer reuse and NGG implementation are references for ongoing work.
+  [xcl `amd-dev`](https://github.com/xcl-dev/xcl/tree/amd-dev)
+- Thanks to the **Antigravity Teamwork** contributors for the first-run testing and the initial RDNA1
+  mesh-as-compute work. [Development notes](ESTADO.md)
+
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC
   decoders used by `tools/rpf9dump` (git submodule).
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): GFX10 resource-descriptor layout (`tools/gfx10_formats.json`),
